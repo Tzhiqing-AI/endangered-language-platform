@@ -209,6 +209,10 @@ STATICFILES_DIRS = [
     os.path.join(BASE_DIR, 'static'),
 ]
 
+# 静态资源统一版本号：由 site_context 注入模板，模板只用 ?v={{ static_version }}
+# 发版时改这里（或通过环境变量 STATIC_VERSION 覆盖），无需逐处修改模板
+STATIC_VERSION = os.getenv('STATIC_VERSION', '20261108c')
+
 STORAGES = {
     'default': {
         'BACKEND': 'django.core.files.storage.FileSystemStorage',
@@ -267,14 +271,14 @@ MONGODB_NAME = os.getenv('MONGODB_NAME', 'language_nosql')
 
 NEO4J_URI = os.getenv('NEO4J_URI', 'bolt://localhost:7687')
 NEO4J_USER = os.getenv('NEO4J_USER', 'neo4j')
-NEO4J_PASSWORD = os.getenv('NEO4J_PASSWORD', '')
+NEO4J_PASSWORD = os.getenv('NEO4J_PASSWORD', 'neo4j_pass')
 
 # =============================================================================
 # ChromaDB 配置（Docker 部署，语义推荐）
 # =============================================================================
 
 CHROMADB_HOST = os.getenv('CHROMADB_HOST', 'localhost')
-CHROMADB_PORT = int(os.getenv('CHROMADB_PORT', '8000'))
+CHROMADB_PORT = int(os.getenv('CHROMADB_PORT', '8001'))
 
 
 # =============================================================================

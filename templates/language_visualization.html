@@ -351,6 +351,14 @@
     }
 
     .awakening-chip:hover { background: rgba(13, 148, 136, 0.18); color: #0f766e; }
+    .awakening-more {
+        margin-left: auto;
+        font-size: 0.76rem;
+        font-weight: 700;
+        color: var(--gold);
+        text-decoration: none;
+    }
+    .awakening-more:hover { text-decoration: underline; }
     .empty { color: #64748b; font-size: 0.82rem; }
 
     .coverage-list { display: grid; gap: 0.8rem; margin-top: 0.4rem; }
@@ -650,7 +658,7 @@
                 <span><b>{{ item.name }}</b> {{ item.value }} 种 · {{ item.pct }}%</span>
                 {% endfor %}
             </div>
-            <p class="chart-note" style="margin-top: 0.9rem;">这里展示的是本系统统一的 UNESCO 五级分类（不安全 / 危险 / 濒危 / 垂危 / 灭绝）。ELCat 原始分级保留在语言详情与数据管理页的辅助标签中。</p>
+            <p class="chart-note" style="margin-top: 0.9rem;">这里展示的是本系统 UNESCO 五级分类（不安全 / 危险 / 濒危 / 垂危 / 灭绝），以及不属于五级的复苏、安全和未分类记录。ELCat 原始分级保留在语言详情与数据管理页的辅助标签中。</p>
         </div>
     </section>
 
@@ -670,6 +678,7 @@
         <section class="insight-card">
             <header><span>03</span><h3>语系版图</h3></header>
             <div id="familyChart" class="chart tall"></div>
+            <p class="chart-note">按第一层语系统计，共 {{ stats.families|intcomma }} 个语系；多级语系路径只取最外层，与首页口径一致。</p>
         </section>
         <section class="insight-card">
             <header><span>04</span><h3>国家分布</h3></header>
@@ -701,7 +710,11 @@
         </section>
 
         <section class="insight-card">
-            <header><span>06</span><h3>沉睡与复苏</h3></header>
+            <header><span>06</span><h3>沉睡与复苏</h3>
+                {% if awakening %}
+                <a class="awakening-more" href="{% url 'Dashboard:language_list' %}?legacy_level=awakening">查看全部 <i class="bi bi-arrow-right"></i></a>
+                {% endif %}
+            </header>
             <div class="dormant-banner">
                 <strong>{{ stats.extinct|intcomma }}</strong>
                 <span>种语言已灭绝，仍有记录与文献可循</span>
@@ -867,6 +880,7 @@
         <form class="ai-form" id="ai-form">
             {% csrf_token %}
             <input type="text" name="language_text" id="analysis-input"
+                   value="{{ language_text|default:'' }}" maxlength="{{ text_max_chars|default:5000 }}"
                    placeholder="例如：为什么濒危语言主要分布在哪些语系？" autocomplete="off">
             <button type="submit"><i class="bi bi-lightning-charge-fill me-1"></i>解读</button>
         </form>
@@ -897,7 +911,7 @@
 {% endblock %}
 
 {% block extra_js %}
-<script src="{% static 'js/echarts.min.js' %}"></script>
+<script src="{% static 'js/echarts.min.js' %}?v={{ static_version }}"></script>
 <script>
 (function () {
     function readData(id) {

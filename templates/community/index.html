@@ -76,7 +76,7 @@
                                         <span class="badge bg-warning ms-1">精华</span>
                                         {% endif %}
                                     </h5>
-                                    <p class="post-preview text-muted">{{ post.content|truncatewords:30 }}</p>
+                                    <p class="post-preview text-muted">{{ post.content|truncatechars:160 }}</p>
                                     <div class="post-meta">
                                         <span class="me-3">
                                             <i class="bi bi-person me-1"></i>{{ post.author.name }}
@@ -192,7 +192,7 @@
 
             <div class="card">
                 <div class="card-header bg-primary text-white">
-                    <i class="bi bi-person-plus me-2"></i>活跃用户
+                    <i class="bi bi-person-plus me-2"></i>人气用户
                 </div>
                 <div class="card-body">
                     {% if active_users %}
@@ -205,7 +205,7 @@
                         {% endfor %}
                     </div>
                     {% else %}
-                    <p class="text-muted">暂无活跃用户</p>
+                    <p class="text-muted">暂无人气用户</p>
                     {% endif %}
                 </div>
             </div>

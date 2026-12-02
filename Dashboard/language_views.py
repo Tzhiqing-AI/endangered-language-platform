@@ -16,26 +16,88 @@ from django.shortcuts import render, redirect
 from django.db import transaction
 from django.contrib import messages
 from django.views.decorators.csrf import csrf_protect
-from django.http import JsonResponse
+from django.views.decorators.http import require_GET
+from django.http import JsonResponse, HttpResponse
 
 from Dashboard.models import (
     Language, LEGACY_LEVEL_LABELS, ELCAT_LEVEL_LABELS,
+    TRANSMISSION_LABELS,
 )
 from Dashboard.forms import LanguageForm
 from Dashboard.common import (
-    get_user_context, get_chart_data, get_paginated_languages,
-    validate_csv_file, parse_csv_row, check_duplicate_language,
-    invalidate_language_stats_cache, count_distinct_countries,
-    count_distinct_families, pagination_window,
+    get_user_context, get_chart_data, get_overview_stats,
+    get_paginated_languages, build_country_counter,
+    parse_csv_row, check_duplicate_language,
+    invalidate_language_stats_cache, pagination_window,
     ENDANGERMENT_LEVELS, MAX_SEARCH_LENGTH, CSV_BATCH_SIZE
 )
-from Dashboard.constants import EXCLUDED_MAJOR_LANGUAGES
+from Dashboard import import_parsers
+from Dashboard.constants import EXCLUDED_MAJOR_LANGUAGES, UNESCO_LEVEL_KEYS
 from Dashboard.risk_service import (
     get_alerts, get_risk_profile, get_risk_stats, get_service_meta,
 )
 from language.utils import login_required_redirect
 
 logger = logging.getLogger(__name__)
+
+
+# =============================================================================
+# 详情页展示字段：视图层把原始编码统一转成中文标签，模板不再比较值
+# =============================================================================
+
+# 使用者趋势：源库存 -1/1~5，旧库遗留 Increasing/Stable/Decreasing 等文本
+_SPEAKER_TREND_PRESENTATION = {
+    '-1': ('稳定/增长', '📈', '#10b981'),
+    '1': ('缓慢下降', '↘️', '#d97706'),
+    '2': ('逐步下降', '↘️', '#d97706'),
+    '3': ('稳定下降', '📉', '#ef4444'),
+    '4': ('加速下降', '📉', '#ef4444'),
+    '5': ('快速下降', '📉', '#ef4444'),
+    'increasing': ('增长', '📈', '#10b981'),
+    'stable': ('稳定', '➡️', '#0f766e'),
+    'decreasing': ('下降', '📉', '#ef4444'),
+}
+
+
+def _speaker_trend_presentation(value) -> Tuple[str, str, str]:
+    """把使用者趋势编码转成 (中文标签, 图标, 颜色)，取不到时返回空。"""
+    key = '' if value is None else str(value).strip().lower()
+    return _SPEAKER_TREND_PRESENTATION.get(key, ('', '', ''))
+
+
+def _speaker_trend_icon_class(value) -> str:
+    """搜索页卡片使用的 bootstrap 图标，与展示映射同一套判定。"""
+    _label, _icon, color = _speaker_trend_presentation(value)
+    if color == '#10b981':
+        return 'bi-arrow-up-circle-fill'
+    if color == '#d97706':
+        return 'bi-dash-circle-fill'
+    if color == '#ef4444':
+        return 'bi-arrow-down-circle-fill'
+    return 'bi-dash-circle'
+
+
+def _transmission_label(value) -> str:
+    """把代际传承编码（-1~5 / many、some、few、none）转成中文标签。"""
+    raw = '' if value is None else str(value).strip()
+    return TRANSMISSION_LABELS.get(raw) or TRANSMISSION_LABELS.get(raw.lower(), '')
+
+
+# 使用领域：源表 domain_of_use.level -1~5
+_DOMAIN_OF_USE_LABELS = {
+    '-1': '多数领域使用（含官方场合）',
+    '1': '多数领域使用（官方场合除外）',
+    '2': '部分非官方领域使用',
+    '3': '主要用于家庭/与家人',
+    '4': '基本仅用于家庭/与家人',
+    '5': '仅用于少数特定领域',
+}
+
+
+def _domain_label(value) -> str:
+    """把使用领域等级编码（-1~5）转成中文标签。"""
+    raw = '' if value is None else str(value).strip()
+    return _DOMAIN_OF_USE_LABELS.get(raw, '')
 
 
 def language(request):
@@ -45,34 +107,30 @@ def language(request):
     URL: /Dashboard/language/
     Method: GET
     """
-    from django.db.models import Sum, Avg
     from Community.models import Post, Reply
     from User.models import User
 
     user, name, is_admin = get_user_context(request)
 
-    # 获取语言统计（总数按实际记录数，不因名称为空而漏计）
+    # 概览统计统一走 get_overview_stats，明确区分记录数与去重语种数；
+    # “濒危”只认 UNESCO 五级，安全 / 复苏 / 未分类单列。
+    overview = get_overview_stats()
     chart_data = get_chart_data()
-    total_languages = Language.objects.count()
 
-    # 获取濒危语言数量（只排除英语等主流大语种，不安全和危险也算濒危）
-    endangered_count = Language.objects.exclude(
-        language_name__in=EXCLUDED_MAJOR_LANGUAGES
-    ).count()
+    total_languages = overview['total_records']
+    distinct_languages = overview['distinct_languages']
+    endangered_count = overview['endangered']
+    total_speakers = overview['total_speakers']
+    avg_speakers = overview['avg_speakers']
+    family_count = overview['families']
+    country_count = overview['countries']
 
-    # 获取使用人数统计（只统计濒危语言，排除英语等主流大语种）
-    speaker_stats = Language.objects.exclude(
-        language_name__in=EXCLUDED_MAJOR_LANGUAGES
-    ).exclude(
-        number_of_speakers__isnull=True
-    ).aggregate(
-        total_speakers=Sum('number_of_speakers'),
-        avg_speakers=Avg('number_of_speakers')
+    # 重点国家数量走查询，不再在模板里写死；口径与“濒危语言”一致（UNESCO 五级）
+    endangered_countries = build_country_counter(
+        Language.objects.filter(legacy_endangerment_level__in=UNESCO_LEVEL_KEYS)
     )
-
-    # 语系 / 国家统计：数据库先去重，再按既有口径拆分
-    family_count = count_distinct_families()
-    country_count = count_distinct_countries()
+    australia_count = endangered_countries.get('Australia', 0)
+    france_count = endangered_countries.get('France', 0)
 
     # 获取社区统计
     # 注意：Post 模型的状态值为 'draft'、'published'、'hidden'、'banned'，没有 'approved'
@@ -149,11 +207,17 @@ def language(request):
         'is_admin': is_admin == 1 if user else False,
         'chart_data': chart_data,
         'total_languages': total_languages,
+        'distinct_languages': distinct_languages,
         'endangered_count': endangered_count,
-        'total_speakers': int(speaker_stats['total_speakers'] or 0),
-        'avg_speakers': int(speaker_stats['avg_speakers'] or 0),
+        'total_speakers': total_speakers,
+        'avg_speakers': avg_speakers,
+        'speaker_languages': overview['speaker_languages'],
+        'risk_batches': overview['risk_batches'],
+        'risk_total': overview['risk_total'],
         'family_count': family_count,
         'country_count': country_count,
+        'australia_count': australia_count,
+        'france_count': france_count,
         'total_posts': total_posts,
         'total_replies': total_replies,
         'total_users': total_users,
@@ -168,7 +232,7 @@ def language(request):
 @csrf_protect
 def language_list(request):
     """
-    语言数据列表视图 - 支持增删改查和 CSV 导入
+    语言数据列表视图 - 支持增删改查和多格式批量导入
 
     URL: /Dashboard/language_list/
     Methods: GET, POST
@@ -197,6 +261,12 @@ def _handle_language_list_get(request, user, name):
         sort_field = 'language_id'
 
     queryset = Language.objects.all()
+
+    # 最小筛选参数：供洞察页「正在复苏」卡片跳转查看全部，沿用现有列表页
+    legacy_level = request.GET.get('legacy_level', '')
+    if legacy_level == 'awakening':
+        queryset = queryset.filter(legacy_endangerment_level='awakening')
+
     if order == 'desc':
         queryset = queryset.order_by(f'-{sort_field}')
     else:
@@ -214,7 +284,9 @@ def _handle_language_list_get(request, user, name):
         'paginator': paginator,
         'page_obj': page_obj,
         'page_numbers': pagination_window(page_obj.number, paginator.num_pages),
-        'query_prefix': f'sort={sort_field}&order={order}&',
+        'query_prefix': f'sort={sort_field}&order={order}&' + (
+            f'legacy_level={legacy_level}&' if legacy_level == 'awakening' else ''),
+        'legacy_level': legacy_level,
         'csv_result': csv_result,
         'data': get_chart_data(),
         'name': name,
@@ -246,7 +318,7 @@ def _handle_language_list_post(request, user, name):
         elif 'deleteBtn' in request.POST:
             return _handle_delete_language(request, user)
         elif 'fileBtn' in request.POST:
-            return _handle_csv_import(request, user)
+            return _handle_file_import(request, user)
         else:
             messages.warning(request, "未知的操作类型")
             return redirect('/Dashboard/language_list/')
@@ -378,98 +450,141 @@ def _handle_delete_language(request, user):
     return redirect('/Dashboard/language_list/')
 
 
-def _handle_csv_import(request, user):
-    """处理 CSV 批量导入"""
-    uploaded_file = request.FILES.get('myFile')
+def _flush_import_batch(languages_to_create, error_messages, fmt_label, sheet_name):
+    """写入一批（≤CSV_BATCH_SIZE 条），返回 (成功数增量, 失败数增量)。"""
+    if not languages_to_create:
+        return 0, 0
+    batch_size = len(languages_to_create)
+    source = f"{fmt_label}" + (f" / {sheet_name}" if sheet_name else "")
+    try:
+        with transaction.atomic():
+            Language.objects.bulk_create(languages_to_create)
+        logger.info(f"{source} 批量导入 {batch_size} 条语言数据")
+        return batch_size, 0
+    except Exception as e:
+        logger.error(f"{source} 批量插入失败: {str(e)}", exc_info=True)
+        # 数据库层面的拒绝（如字段超长）不能定位到具体行时，逐条重试，
+        # 让好行仍然入库、坏行单独报错，避免整批被拖垮。
+        saved, failed = 0, 0
+        for obj in languages_to_create:
+            try:
+                with transaction.atomic():
+                    obj.save()
+                saved += 1
+            except Exception as row_error:
+                failed += 1
+                error_messages.append(
+                    f"语言 '{obj.language_name}' 写入失败: {row_error}"
+                )
+        if saved:
+            logger.info(f"{source} 逐条回退写入 {saved} 条语言数据")
+        error_messages.append(f"批量插入失败（{source}）: {str(e)}")
+        return saved, failed
 
-    is_valid, error_msg = validate_csv_file(uploaded_file)
+
+def _handle_file_import(request, user):
+    """
+    处理多格式批量导入（csv/txt/tsv/md/xlsx/xls/json）。
+
+    流程：格式探测 → 上传校验 → 适配器解析 → 表头/列名归一化 → 8 列字符串
+    → 复用 parse_csv_row / 去重 / bulk_create / session 结果。
+    去重、批量写入、结果展示与原本 CSV 路径保持一致，仅「读文件」这一层
+    换成了可插拔适配器。
+    """
+    uploaded_file = request.FILES.get('myFile')
+    filename = getattr(uploaded_file, 'name', '') if uploaded_file else ''
+
+    fmt, error_msg = import_parsers.detect_format(uploaded_file)
+    if not fmt:
+        messages.error(request, f"文件验证失败: {error_msg}")
+        return redirect('/Dashboard/language_list/')
+
+    is_valid, error_msg = import_parsers.validate_upload_file(uploaded_file, fmt)
     if not is_valid:
         messages.error(request, f"文件验证失败: {error_msg}")
         return redirect('/Dashboard/language_list/')
 
     try:
-        file_content = uploaded_file.read()
-        try:
-            data = file_content.decode('utf-8')
-        except UnicodeDecodeError:
-            try:
-                data = file_content.decode('gbk')
-            except UnicodeDecodeError:
-                messages.error(request, "文件编码错误: 请使用 UTF-8 或 GBK 编码的 CSV 文件")
-                return redirect('/Dashboard/language_list/')
+        parsed = import_parsers.parse_import_file(fmt, uploaded_file)
+    except import_parsers.ImportFormatError as e:
+        logger.warning(f"导入文件解析失败 [{filename}]: {e}")
+        messages.error(request, f"文件解析失败: {e}")
+        return redirect('/Dashboard/language_list/')
     except Exception as e:
-        logger.error(f"文件读取失败: {str(e)}")
-        messages.error(request, f"文件读取失败: {str(e)}")
+        logger.error(f"导入文件解析异常 [{filename}]: {str(e)}", exc_info=True)
+        messages.error(request, f"文件解析失败: {str(e)}")
         return redirect('/Dashboard/language_list/')
 
-    reader = csv.reader(StringIO(data))
-    header = next(reader, None)
+    fmt_label = parsed.format_label
+    sheet_name = parsed.sheet_name
+    location = sheet_name or fmt_label
 
     success_count = 0
     error_count = 0
     error_messages = []
     languages_to_create = []
     seen_names = set()
-    line_number = 1
 
-    for row in reader:
-        line_number += 1
-
-        if not row or all(not cell.strip() for cell in row):
+    for line_number, row, row_error in import_parsers.iter_normalized_rows(parsed):
+        if row_error:
+            error_count += 1
+            error_messages.append(f"[{location} {row_error}]")
             continue
 
         is_valid_row, parsed_data, error_msg = parse_csv_row(row, line_number)
-
         if not is_valid_row:
             error_count += 1
-            error_messages.append(error_msg)
+            error_messages.append(f"[{location}] {error_msg}")
             continue
 
         normalized_name = parsed_data['language_name'].strip().lower()
         if normalized_name in seen_names:
             error_count += 1
-            error_messages.append(f"第 {line_number} 行: 语言 '{parsed_data['language_name']}' 在文件中重复")
+            error_messages.append(
+                f"[{location}] 第 {line_number} 行: 语言 '{parsed_data['language_name']}' 在文件中重复"
+            )
             continue
         if check_duplicate_language(parsed_data['language_name']):
             error_count += 1
-            error_messages.append(f"第 {line_number} 行: 语言 '{parsed_data['language_name']}' 已存在")
+            error_messages.append(
+                f"[{location}] 第 {line_number} 行: 语言 '{parsed_data['language_name']}' 已存在"
+            )
             continue
 
         seen_names.add(normalized_name)
         languages_to_create.append(Language(**parsed_data))
 
         if len(languages_to_create) >= CSV_BATCH_SIZE:
-            batch_size = len(languages_to_create)
-            try:
-                with transaction.atomic():
-                    Language.objects.bulk_create(languages_to_create)
-                success_count += batch_size
-                logger.info(f"批量导入 {batch_size} 条语言数据")
-            except Exception as e:
-                error_count += batch_size
-                error_messages.append(f"批量插入失败: {str(e)}")
-            finally:
-                languages_to_create = []
+            saved, failed = _flush_import_batch(
+                languages_to_create, error_messages, fmt_label, sheet_name,
+            )
+            success_count += saved
+            error_count += failed
+            languages_to_create = []
 
-    if languages_to_create:
-        batch_size = len(languages_to_create)
-        try:
-            with transaction.atomic():
-                Language.objects.bulk_create(languages_to_create)
-            success_count += batch_size
-            logger.info(f"批量导入 {batch_size} 条语言数据")
-        except Exception as e:
-            error_count += batch_size
-            error_messages.append(f"批量插入失败: {str(e)}")
+    saved, failed = _flush_import_batch(
+        languages_to_create, error_messages, fmt_label, sheet_name,
+    )
+    success_count += saved
+    error_count += failed
 
     request.session['csv_import_result'] = {
         'success': success_count,
         'failed': error_count,
         'errors': error_messages[:500],
+        # 新增字段：让结果区能显示「从哪种格式导入」
+        'format': fmt_label,
+        'filename': filename,
+        'sheet': sheet_name,
     }
 
+    logger.info(
+        f"用户 {user.username} 从 {fmt_label} 文件 {filename} 导入语言数据: "
+        f"成功 {success_count} 条，失败 {error_count} 条"
+    )
+
     if success_count > 0:
-        messages.success(request, f"成功导入 {success_count} 条语言数据")
+        messages.success(request, f"成功从 {fmt_label} 导入 {success_count} 条语言数据")
 
     if error_count > 0:
         display_errors = error_messages[:5]
@@ -482,6 +597,25 @@ def _handle_csv_import(request, user):
         messages.info(request, "文件为空或未包含有效数据")
 
     return redirect('/Dashboard/language_list/')
+
+
+@login_required_redirect
+@require_GET
+def import_template(request, fmt):
+    """下载指定格式的批量导入模板（仅登录用户可用）。"""
+    try:
+        content, content_type, filename = import_parsers.build_template(fmt)
+    except import_parsers.ImportFormatError as e:
+        return JsonResponse({'status': 'error', 'message': str(e)}, status=400)
+    except Exception as e:
+        logger.error(f"生成导入模板失败: {str(e)}", exc_info=True)
+        return JsonResponse({'status': 'error', 'message': '模板生成失败'}, status=500)
+
+    response = HttpResponse(content, content_type=content_type)
+    response['Content-Disposition'] = f'attachment; filename="{filename}"'
+    response['Content-Length'] = str(len(content))
+    response['X-Content-Type-Options'] = 'nosniff'
+    return response
 
 
 @login_required_redirect
@@ -524,11 +658,20 @@ def language_search(request):
                 Q(additional_notes__icontains=search_query)
             ).distinct()
     else:
-        queryset = Language.objects.all()
+        # 空关键词不返回全表：既慢又容易被误读为“检索结果”，直接渲染空态
+        queryset = Language.objects.none()
 
     queryset = queryset.order_by('-language_id')
 
     paginator, page_obj = get_paginated_languages(queryset, page_number)
+
+    # 趋势标签/颜色/图标在视图层统一映射，模板不再比较原始编码，
+    # 旧库遗留的 Increasing / Decreasing 也会正常显示
+    for lang in page_obj:
+        label, _icon, color = _speaker_trend_presentation(lang.speaker_trends)
+        lang.speaker_trend_label = label
+        lang.speaker_trend_color = color
+        lang.speaker_trend_icon_class = _speaker_trend_icon_class(lang.speaker_trends)
 
     context = {
         'languages': page_obj,
@@ -541,7 +684,7 @@ def language_search(request):
         'username': user.username if user else '',
         'is_admin': is_admin == 1 if user else False,
         'endangerment_levels': ENDANGERMENT_LEVELS,
-        'result_count': queryset.count()
+        'result_count': paginator.count
     }
 
     return render(request, 'language_search.html', context)
@@ -578,48 +721,55 @@ def user_management(request):
     if current_role not in ('all', 'admin', 'expert', 'normal'):
         current_role = 'all'
 
-    # 使用 annotation 一次性查询所有用户的帖子和回复数，避免 N+1
-    users_data = User.objects.filter(is_active=True).annotate(
+    from django.core.paginator import Paginator
+    from types import SimpleNamespace
+
+    # 统计走一次聚合；分页走 QuerySet，避免把全部活跃用户读进内存
+    active_users = User.objects.filter(is_active=True)
+    role_stats = active_users.aggregate(
+        total_count=Count('username'),
+        admin_count=Count('username', filter=Q(admin=1)),
+        expert_count=Count('username', filter=Q(expert=1)),
+        normal_count=Count('username', filter=Q(admin=0, expert=0)),
+    )
+
+    users_qs = active_users.annotate(
         post_count=Count('posts', filter=Q(posts__status='published')),
         reply_count=Count('replies', filter=Q(replies__is_deleted=False))
-    ).order_by('username').values(
-        'username', 'name', 'regtime', 'admin', 'expert', 'post_count', 'reply_count'
-    )
-
-    users_list = []
-    for u in users_data:
-        users_list.append({
-            'user': User(username=u['username'], name=u['name'],
-                         regtime=u['regtime'], admin=u['admin'],
-                         expert=u.get('expert', 0)),
-            'post_count': u['post_count'],
-            'reply_count': u['reply_count'],
-        })
-
-    # 统计始终按全量用户计算，不受当前筛选影响
-    total_count = len(users_list)
-    admin_count = sum(1 for u in users_list if u['user'].admin == 1)
-    expert_count = sum(1 for u in users_list if u['user'].expert == 1)
-    normal_count = sum(
-        1 for u in users_list
-        if u['user'].admin != 1 and u['user'].expert != 1
-    )
+    ).order_by('username')
 
     if current_role == 'admin':
-        filtered_users = [u for u in users_list if u['user'].admin == 1]
+        users_qs = users_qs.filter(admin=1)
     elif current_role == 'expert':
-        filtered_users = [u for u in users_list if u['user'].expert == 1]
+        users_qs = users_qs.filter(expert=1)
     elif current_role == 'normal':
-        filtered_users = [
-            u for u in users_list
-            if u['user'].admin != 1 and u['user'].expert != 1
-        ]
-    else:
-        filtered_users = users_list
+        users_qs = users_qs.filter(admin=0, expert=0)
 
-    from django.core.paginator import Paginator
-    paginator = Paginator(filtered_users, 20)
+    paginator = Paginator(users_qs, 20)
+    # 角色筛选后的总数已在聚合里算过，直接复用，省掉 Paginator 的 count 查询
+    role_total = {
+        'all': role_stats['total_count'],
+        'admin': role_stats['admin_count'],
+        'expert': role_stats['expert_count'],
+        'normal': role_stats['normal_count'],
+    }[current_role]
+    paginator.count = role_total
     page_obj = paginator.get_page(request.GET.get('page', 1))
+
+    # 仅包装当前页的 20 条，模板沿用 item.user / item.post_count 结构
+    users_data = [
+        SimpleNamespace(
+            user=u,
+            post_count=u.post_count,
+            reply_count=u.reply_count,
+        )
+        for u in page_obj.object_list
+    ]
+
+    total_count = role_stats['total_count']
+    admin_count = role_stats['admin_count']
+    expert_count = role_stats['expert_count']
+    normal_count = role_stats['normal_count']
 
     context = {
         'name': name,
@@ -627,7 +777,7 @@ def user_management(request):
         'is_admin': True,
         'is_super_admin': is_super_admin,
         'super_admin_username': super_admin_username,
-        'users_data': page_obj,
+        'users_data': users_data,
         'page_obj': page_obj,
         'page_numbers': pagination_window(page_obj.number, paginator.num_pages),
         'current_role': current_role,
@@ -805,6 +955,10 @@ def language_detail(request, language_id):
             'trend': trend,
             'domain': domain,
             'source': None,
+            # 等级编码统一在视图层转成中文标签，模板不再直接输出源表编号
+            'transmission_label': _transmission_label(transmission.level) if transmission else '',
+            'trend_label': _speaker_trend_presentation(trend.level)[0] if trend else '',
+            'domain_label': _domain_label(domain.level) if domain else '',
         }
 
     # 使用者记录：优先 preferred，缺失字段时选信息最全的一条
@@ -936,12 +1090,20 @@ def language_detail(request, language_id):
         related_post_filter, status='published'
     ).count()
 
+    # 展示字段统一在视图层转换，模板只负责输出
+    trend_label, trend_icon, trend_color = _speaker_trend_presentation(lang.speaker_trends)
+    transmission_label = _transmission_label(lang.intergenerational_transmission)
+
     context = {
         'language': lang,
         'location': location,
         'location_valid': location_valid,
         'endangerment_label': endangerment_label,
         'endangerment_class': lang.legacy_endangerment_level or 'unknown',
+        'speaker_trend_label': trend_label,
+        'speaker_trend_icon': trend_icon,
+        'speaker_trend_color': trend_color,
+        'transmission_label': transmission_label,
         'vitality_info': vitality_info,
         'speaker': speaker,
         'speaker_demographics': speaker_demographics,
@@ -991,15 +1153,12 @@ def admin_dashboard(request):
 
     # 时间范围
     now = timezone.now()
-    today = now.date()
     week_ago = now - timedelta(days=7)
-    month_ago = now - timedelta(days=30)
 
-    # 语言统计
-    total_languages = Language.objects.count()
-    endangered_languages = Language.objects.exclude(
-        language_name__in=EXCLUDED_MAJOR_LANGUAGES
-    ).count()
+    # 语言统计（与首页共用 get_overview_stats，口径一致）
+    overview = get_overview_stats()
+    total_languages = overview['total_records']
+    endangered_languages = overview['endangered']
 
     # 用户统计
     total_users = User.objects.filter(is_active=True).count()
@@ -1007,11 +1166,12 @@ def admin_dashboard(request):
     new_users_week = User.objects.filter(is_active=True, regtime__gte=week_ago).count()
     expert_users = User.objects.filter(is_active=True, expert=1).count()
 
-    # 帖子统计
-    total_posts = Post.objects.count()
-    posts_week = Post.objects.filter(created_at__gte=week_ago).count()
+    # 帖子统计：与社区首页保持一致，只统计已发布帖子；
+    # 待审数单独统计，Reply 模型没有审核字段，因此不含回复。
+    published_posts = Post.objects.filter(status='published')
+    total_posts = published_posts.count()
+    posts_week = published_posts.filter(created_at__gte=week_ago).count()
     posts_pending = Post.objects.filter(needs_moderation=True, moderation_queue='pending').count()
-    posts_today = Post.objects.filter(created_at__date=today).count()
 
     # 回复统计
     total_replies = Reply.objects.filter(is_deleted=False).count()
@@ -1029,16 +1189,6 @@ def admin_dashboard(request):
     # 最新注册用户
     new_users = User.objects.order_by('-regtime')[:5]
 
-    # 语言濒危等级分布（本系统 UNESCO 五级）
-    endangerment_stats = {
-        'unsafe': Language.objects.filter(legacy_endangerment_level='unsafe').count(),
-        'danger': Language.objects.filter(legacy_endangerment_level='danger').count(),
-        'endangered': Language.objects.filter(legacy_endangerment_level='endangered').count(),
-        'seriously_endangered': Language.objects.filter(legacy_endangerment_level='seriously_endangered').count(),
-        'extinct': Language.objects.filter(legacy_endangerment_level='extinct').count(),
-        'awakening': Language.objects.filter(legacy_endangerment_level='awakening').count(),
-    }
-
     context = {
         'name': name,
         'username': user.username,
@@ -1055,7 +1205,6 @@ def admin_dashboard(request):
         'total_posts': total_posts,
         'posts_week': posts_week,
         'posts_pending': posts_pending,
-        'posts_today': posts_today,
         # 回复
         'total_replies': total_replies,
         'replies_week': replies_week,
@@ -1065,7 +1214,6 @@ def admin_dashboard(request):
         # 列表
         'hot_posts': hot_posts,
         'new_users': new_users,
-        'endangerment_stats': endangerment_stats,
     }
 
     return render(request, 'admin_dashboard.html', context)

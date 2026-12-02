@@ -55,6 +55,16 @@ img {
     word-break: break-word;
 }
 
+/* 列表卡片摘要：中英文都按行截断，避免长帖撑破卡片 */
+.post-preview {
+    display: -webkit-box;
+    -webkit-line-clamp: 3;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    overflow-wrap: break-word;
+    word-break: break-word;
+}
+
 /* 触摸设备适配 */
 @media (hover: none) and (pointer: coarse) {
     /* 禁用触摸设备上的悬停变换效果 */

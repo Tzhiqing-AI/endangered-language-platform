@@ -6,6 +6,12 @@
     }
     // 语言数据 - 由后端 json_script 安全序列化
     var languages = JSON.parse(document.getElementById('map-data').textContent || '[]');
+    // 全库收录总数（含无坐标、未上图的记录），用于解释三档合计与总数的差
+    var totalLanguages = parseInt(
+        document.getElementById('languageMap').getAttribute('data-total-languages'), 10);
+    if (!isFinite(totalLanguages) || totalLanguages < 0) {
+        totalLanguages = languages.length;
+    }
 
     // 风险口径元信息：三档标签/颜色 + 校准状态，随快照只下发一次
     var riskMeta = {};
@@ -17,6 +23,15 @@
             riskMeta = {};
         }
     }
+    // 分档界以 riskMeta.threshold 为准（比例 0.5 展示为 50），模板不再硬编码
+    (function syncRiskThreshold() {
+        var el = document.getElementById('riskThresholdText');
+        var threshold = Number(riskMeta.threshold);
+        if (!el || !isFinite(threshold)) return;
+        el.textContent = String(threshold > 0 && threshold <= 1
+            ? Math.round(threshold * 100)
+            : threshold);
+    })();
     var RISK_TIERS = riskMeta.tiers || {
         low: { label: '低风险', color: '#10b981' },
         medium: { label: '中风险', color: '#f59e0b' },
@@ -74,8 +89,8 @@
 
     var map = new AMap.Map('languageMap', MAP_OPTIONS);
 
-    // 关闭三维楼块和 POI 图层，减少拖动/缩放时的渲染压力
-    map.setFeatures(['bg', 'road']);
+    // 保留底图与道路，并开启 point 图层以显示地名/POI 注记（三维楼块 building 仍关闭）
+    map.setFeatures(['bg', 'road', 'point']);
     map.on('complete', scheduleMapResize);
     // 聚合模式的视口取数：建图后立即绑定，moveend/zoomend 触发
     bindViewportEvents(map);
@@ -103,6 +118,11 @@
 
     // 超过该数量时密集点自动聚合，避免低缩放级别下点位堆叠
     var CLUSTER_THRESHOLD = 260;
+
+    // 语言列表分页渲染：首屏只建前 N 条，其余点击“加载更多”追加
+    var LIST_PAGE_SIZE = 200;
+    var listRenderItems = [];
+    var listRenderOffset = 0;
 
     // 风险三档：标签与颜色来自后端 riskMeta（与详情页、预警榜同一口径），
     // 圆点尺寸只在前端按档位递增，不再依赖旧的 riskLabel / riskScore。
@@ -246,7 +266,7 @@
         currentClusterer = null;
         markers = [];
         map = new AMap.Map('languageMap', MAP_OPTIONS);
-        map.setFeatures(['bg', 'road']);
+        map.setFeatures(['bg', 'road', 'point']);
         map.on('complete', scheduleMapResize);
         // 新实例必须重新绑定，否则重建后 moveend/zoomend 不再触发视口取数
         bindViewportEvents(map);
@@ -344,13 +364,88 @@
         }
     }
 
-    // 统一聚合入口：异步加载插件期间若视图已切换，则丢弃本次回调
+    // 聚合组件不可用时的兜底上限，避免一次性把三千多个 marker 塞进地图卡死
+    var CLUSTER_FALLBACK_LIMIT = 300;
+    // 插件异步加载的超时上限：加载失败时回调不会触发，必须自己兜底
+    var CLUSTER_PLUGIN_TIMEOUT = 5000;
+    var clusterPluginTimer = null;
+
+    // reason: 'timeout'（5 秒未回调） / 'unavailable'（回调抛错或插件缺失）
+    function showClusterFallbackNotice(shown, total, reason) {
+        var container = document.querySelector('.map-container');
+        if (!container) return;
+        var el = document.getElementById('mapFallbackNotice');
+        if (!el) {
+            el = document.createElement('div');
+            el.id = 'mapFallbackNotice';
+            el.className = 'map-fallback-notice';
+            container.appendChild(el);
+        }
+        var reasonText = reason === 'timeout'
+            ? '聚合插件加载超时（5 秒未响应）'
+            : '聚合插件不可用';
+        el.textContent = reasonText + '，仅显示前 ' + shown + ' / ' + total + ' 个点位';
+        el.style.display = 'block';
+    }
+
+    function hideClusterFallbackNotice() {
+        var el = document.getElementById('mapFallbackNotice');
+        if (el) el.style.display = 'none';
+    }
+
+    // 聚合加载失败：只渲染前 N 个点并给出提示，保证页面仍可交互
+    function addClusterFallback(markerList, reason) {
+        map.add(markerList.slice(0, CLUSTER_FALLBACK_LIMIT));
+        showClusterFallbackNotice(
+            Math.min(markerList.length, CLUSTER_FALLBACK_LIMIT),
+            markerList.length,
+            reason
+        );
+    }
+
+    // 统一聚合入口：异步加载插件期间若视图已切换，则丢弃本次回调；
+    // 5 秒内没回调按超时兜底，避免脚本加载失败时地图一屏空白
     function addClusterLayer(markerList, gridSize, maxZoom, renderFn) {
         var seq = clusterRenderSeq;
+        var settled = false;
+
+        if (clusterPluginTimer) {
+            clearTimeout(clusterPluginTimer);
+            clusterPluginTimer = null;
+        }
+
+        function settle(reason) {
+            if (settled) return;
+            settled = true;
+            if (clusterPluginTimer) {
+                clearTimeout(clusterPluginTimer);
+                clusterPluginTimer = null;
+            }
+            // 视图已切换：由新一次渲染负责，旧点集不再兜底
+            if (seq !== clusterRenderSeq) return;
+            addClusterFallback(markerList, reason);
+        }
+
+        clusterPluginTimer = setTimeout(function() {
+            clusterPluginTimer = null;
+            settle('timeout');
+        }, CLUSTER_PLUGIN_TIMEOUT);
+
         try {
             map.plugin('AMap.MarkerClusterer', function() {
+                // 超时兜底已经接管，迟到的回调直接丢弃
+                if (settled) return;
+                settled = true;
+                if (clusterPluginTimer) {
+                    clearTimeout(clusterPluginTimer);
+                    clusterPluginTimer = null;
+                }
                 if (seq !== clusterRenderSeq) return;
                 try {
+                    if (typeof AMap === 'undefined' || typeof AMap.MarkerClusterer !== 'function') {
+                        addClusterFallback(markerList, 'unavailable');
+                        return;
+                    }
                     currentClusterer = new AMap.MarkerClusterer(map, markerList, {
                         gridSize: gridSize,
                         maxZoom: maxZoom,
@@ -358,12 +453,13 @@
                         minClusterSize: 2,
                         renderClusterMarker: renderFn || renderClusterMarker
                     });
+                    hideClusterFallbackNotice();
                 } catch (err) {
-                    map.add(markerList);
+                    addClusterFallback(markerList, 'unavailable');
                 }
             });
         } catch (e) {
-            map.add(markerList);
+            settle('unavailable');
         }
     }
 
@@ -577,6 +673,24 @@
         noteEl.classList.toggle('is-uncalibrated', !status.applied);
     }
 
+    // 说明三档计数的作用范围：随筛选/搜索变化，且与全库总数存在“暂无预测/无坐标”的差
+    function updateRiskScopeNote(tierSum) {
+        var el = document.getElementById('riskScopeNote');
+        if (!el) return;
+        var scopeCount = getFilteredLanguages().length;
+        var totalRecords = totalLanguages || languages.length;
+        var noCoord = Math.max(totalRecords - languages.length, 0);
+        var missing = Math.max(scopeCount - tierSum, 0);
+        var text = '当前筛选/搜索范围内可上图 ' + scopeCount + ' 条，三档合计 ' + tierSum + ' 条。';
+        if (missing > 0) {
+            text += '其余 ' + missing + ' 条暂无风险预测，未计入三档。';
+        }
+        if (noCoord > 0) {
+            text += '全库 ' + totalRecords + ' 条中另有 ' + noCoord + ' 条缺少坐标、未上图。';
+        }
+        el.textContent = text;
+    }
+
     function updateRiskPanel(list, top) {
         var counts = { low: 0, medium: 0, high: 0 };
         list.forEach(function(lang) {
@@ -589,10 +703,19 @@
         document.getElementById('riskCountMedium').textContent = counts.medium;
         document.getElementById('riskCountHigh').textContent = counts.high;
 
+        updateRiskScopeNote(counts.low + counts.medium + counts.high);
         updateRiskCalibrationNote();
 
         var listEl = document.getElementById('riskTopList');
         listEl.innerHTML = '';
+        if (!top.length) {
+            // 无命中/无预测时给一行空状态，避免 0/0/0 + 空列表看起来像没加载出来
+            var emptyItem = document.createElement('li');
+            emptyItem.className = 'risk-top-empty';
+            emptyItem.textContent = '当前搜索/筛选下没有可展示的风险预测';
+            listEl.appendChild(emptyItem);
+            return;
+        }
         top.slice(0, 7).forEach(function(lang) {
             var li = document.createElement('li');
             li.className = 'risk-top-item';
@@ -685,46 +808,89 @@
         return n > 0 ? '约' + n.toLocaleString() + '人' : '数据未知';
     }
 
+    // 列表徽标：聚合态区分为“视口内 / 全部”，避免误以为地图丢点
+    function updateListCountBadge(fullCount) {
+        var badgeEl = document.getElementById('filteredCount');
+        var clusterView = currentViewMode === 'marker' && !searchTerm && fullCount > CLUSTER_THRESHOLD;
+        var viewportApplied = clusterViewportLanguages !== languages;
+        badgeEl.textContent = clusterView
+            ? (viewportApplied
+                ? '视口 ' + getClusterLanguages().length + ' / 全部 ' + fullCount
+                : '全部 ' + fullCount)
+            : fullCount;
+    }
+
+    function createListItem(lang) {
+        var li = document.createElement('li');
+        li.className = 'lang-list-item';
+        li.setAttribute('data-index', languageIndexOf(lang));
+        var color = dangerColors[lang.endangerment] || '#64748b';
+        var badge = lang.endangerment;
+        // 风险模式下列表与地图点使用同一套三档口径，避免同一语言两处颜色不一致
+        if (currentViewMode === 'risk') {
+            var tierInfo = riskTierInfo(lang);
+            color = tierInfo ? tierInfo.color : '#64748b';
+            badge = tierInfo
+                ? tierInfo.label + (hasRiskProb(lang) ? ' ' + riskPctText(lang) : '')
+                : '暂无预测';
+        }
+        li.innerHTML = '<div class="lang-dot" style="background:' + color + ';"></div>' +
+            '<div class="lang-info"><div class="lang-name">' + escapeHtml(lang.name) + '</div><div class="lang-meta">' + escapeHtml(lang.region) + ' · ' + escapeHtml(formatSpeakers(lang.speakers)) + '</div></div>' +
+            '<span class="lang-badge" style="background:' + color + ';">' + escapeHtml(badge) + '</span>';
+        li.onclick = function() {
+            focusOnLanguage(lang);
+        };
+        return li;
+    }
+
+    // 追加下一页列表项，替代一次性重建 3394 条 DOM
+    function appendListPage() {
+        if (listRenderOffset >= listRenderItems.length) return;
+        var listEl = document.getElementById('langList');
+        var moreItem = listEl.querySelector('.lang-list-more');
+        if (moreItem) listEl.removeChild(moreItem);
+
+        var end = Math.min(listRenderOffset + LIST_PAGE_SIZE, listRenderItems.length);
+        var fragment = document.createDocumentFragment();
+        for (var i = listRenderOffset; i < end; i++) {
+            fragment.appendChild(createListItem(listRenderItems[i]));
+        }
+        listEl.appendChild(fragment);
+        listRenderOffset = end;
+
+        if (listRenderOffset < listRenderItems.length) {
+            var more = document.createElement('li');
+            more.className = 'lang-list-more';
+            more.textContent = '加载更多（剩余 ' + (listRenderItems.length - listRenderOffset) + ' 条）';
+            more.onclick = appendListPage;
+            listEl.appendChild(more);
+        }
+    }
+
+    // 保证某个语言在列表里已渲染（点击地图点/详情跳转时可能需要翻页）
+    function ensureListItemRendered(lang) {
+        var pos = listRenderItems.indexOf(lang);
+        if (pos === -1) return;
+        while (listRenderOffset <= pos && listRenderOffset < listRenderItems.length) {
+            appendListPage();
+        }
+    }
+
     function updateList() {
         var listEl = document.getElementById('langList');
         listEl.innerHTML = '';
 
-        var filteredLangs = languages.filter(function(lang) {
-            if (currentFilter !== 'all' && lang.endangerment !== currentFilter) return false;
-            if (searchTerm && !lang.name.toLowerCase().includes(searchTerm.toLowerCase())) return false;
-            return true;
-        });
-
-        document.getElementById('filteredCount').textContent = filteredLangs.length;
+        var filteredLangs = getFilteredLanguages();
+        listRenderItems = filteredLangs;
+        listRenderOffset = 0;
+        updateListCountBadge(filteredLangs.length);
 
         if (filteredLangs.length === 0) {
             listEl.innerHTML = '<li class="empty-state"><div class="empty-icon"><i class="bi bi-search"></i></div>未找到匹配的语言</li>';
             return;
         }
 
-        filteredLangs.forEach(function(lang) {
-            var index = languages.indexOf(lang);
-            var li = document.createElement('li');
-            li.className = 'lang-list-item';
-            li.setAttribute('data-index', index);
-            var color = dangerColors[lang.endangerment] || '#64748b';
-            var badge = lang.endangerment;
-            // 风险模式下列表与地图点使用同一套三档口径，避免同一语言两处颜色不一致
-            if (currentViewMode === 'risk') {
-                var tierInfo = riskTierInfo(lang);
-                color = tierInfo ? tierInfo.color : '#64748b';
-                badge = tierInfo
-                    ? tierInfo.label + (hasRiskProb(lang) ? ' ' + riskPctText(lang) : '')
-                    : '暂无预测';
-            }
-            li.innerHTML = '<div class="lang-dot" style="background:' + color + ';"></div>' +
-                '<div class="lang-info"><div class="lang-name">' + escapeHtml(lang.name) + '</div><div class="lang-meta">' + escapeHtml(lang.region) + ' · ' + escapeHtml(formatSpeakers(lang.speakers)) + '</div></div>' +
-                '<span class="lang-badge" style="background:' + color + ';">' + escapeHtml(badge) + '</span>';
-            li.onclick = function() {
-                focusOnLanguage(lang);
-            };
-            listEl.appendChild(li);
-        });
+        appendListPage();
     }
 
     // 聚焦语言
@@ -732,6 +898,9 @@
         map.setCenter([lang.longitude, lang.latitude]);
         map.setZoom(6);
         showLanguageDetail(lang);
+
+        // 该项可能尚未渲染（列表分页），先补齐
+        ensureListItemRendered(lang);
 
         // 高亮列表项
         document.querySelectorAll('.lang-list-item').forEach(function(item) {
@@ -748,6 +917,7 @@
 
     // 高亮列表项
     function highlightListItem(index) {
+        ensureListItemRendered(languages[index]);
         document.querySelectorAll('.lang-list-item').forEach(function(item) {
             item.classList.remove('active');
         });
@@ -761,13 +931,27 @@
     function showLanguageDetail(lang) {
         var panel = document.getElementById('langDetailPanel');
         document.getElementById('detailName').textContent = lang.name;
-        document.getElementById('detailBadge').textContent = lang.endangerment;
-        document.getElementById('detailBadge').style.backgroundColor = dangerColors[lang.endangerment] || '#64748b';
+        var badgeEl = document.getElementById('detailBadge');
+        var tierInfo = currentViewMode === 'risk' ? riskTierInfo(lang) : null;
+        if (currentViewMode === 'risk') {
+            // 风险模式下徽标与列表/地图点同用三档口径；濒危等级降为辅助信息
+            badgeEl.textContent = tierInfo
+                ? tierInfo.label + (hasRiskProb(lang) ? ' ' + riskPctText(lang) : '')
+                : '暂无预测';
+            badgeEl.style.backgroundColor = tierInfo ? tierInfo.color : '#64748b';
+        } else {
+            badgeEl.textContent = lang.endangerment;
+            badgeEl.style.backgroundColor = dangerColors[lang.endangerment] || '#64748b';
+        }
         document.getElementById('detailSpeakers').textContent = formatSpeakers(lang.speakers);
         document.getElementById('detailRegion').textContent = lang.region;
         document.getElementById('detailFamily').textContent = lang.family;
         document.getElementById('detailCoords').textContent = lang.latitude.toFixed(4) + ', ' + lang.longitude.toFixed(4);
-        document.getElementById('detailRisk').textContent = buildRiskDetailText(lang);
+        var riskText = buildRiskDetailText(lang);
+        if (currentViewMode === 'risk') {
+            riskText += '（濒危等级：' + lang.endangerment + '）';
+        }
+        document.getElementById('detailRisk').textContent = riskText;
         panel.classList.add('show');
     }
 
@@ -834,7 +1018,7 @@
         clusterViewportLanguages = languages;
         clearMapLayers();
 
-        map.setZoomAndCenter(4, [105.200213, 36.076518]);
+        // 切模式只换图层，保留用户当前的 center/zoom
         renderCurrentView();
         scheduleMapResize();
     }
@@ -842,21 +1026,36 @@
 
     // 搜索功能：保持当前视图模式，并做轻量防抖
     var searchRenderTimer = null;
+    var previousSearchTerm = '';
     document.getElementById('searchInput').addEventListener('input', function(e) {
-        searchTerm = e.target.value;
+        var nextTerm = e.target.value;
+        var cleared = !!previousSearchTerm && !nextTerm;
+        previousSearchTerm = nextTerm;
+        searchTerm = nextTerm;
         if (searchRenderTimer) {
             clearTimeout(searchRenderTimer);
         }
-        searchRenderTimer = setTimeout(renderCurrentView, 180);
+        searchRenderTimer = setTimeout(function() {
+            if (cleared) {
+                // 搜索期间视口点集不更新，清空后先回退全量，再按当前视口重新取数
+                viewportRequestSeq++;
+                clusterViewportLanguages = languages;
+            }
+            renderCurrentView();
+            if (cleared && currentViewMode === 'marker') {
+                requestClusterViewport();
+            }
+        }, 180);
     });
 
     document.getElementById('searchInput').addEventListener('keypress', function(e) {
         if (e.key === 'Enter') {
-            var firstMatch = languages.find(function(lang) {
-                return lang.name.toLowerCase().includes(searchTerm.toLowerCase());
-            });
-            if (firstMatch) {
-                focusOnLanguage(firstMatch);
+            // 空输入直接返回，避免 includes('') 恒真跳到第一条
+            if (!searchTerm.trim()) return;
+            // 与列表保持一致：在当前筛选 + 搜索的结果里取第一条
+            var matches = getFilteredLanguages();
+            if (matches.length) {
+                focusOnLanguage(matches[0]);
             }
         }
     });

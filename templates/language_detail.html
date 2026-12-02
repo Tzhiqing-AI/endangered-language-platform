@@ -6,7 +6,7 @@
 {% block title %}{{ language|language_display_name }} - 濒危语言详情{% endblock %}
 
 {% block extra_css %}
-<link rel="stylesheet" href="{% static 'css/language_detail.css' %}">
+<link rel="stylesheet" href="{% static 'css/language_detail.css' %}?v={{ static_version }}">
 {% endblock %}
 
 {% block content %}
@@ -75,7 +75,7 @@
                             <div class="detail-item">
                                 <span class="detail-label">使用人数</span>
                                 <span class="detail-value">
-                                    {% if language.number_of_speakers %}
+                                    {% if language.number_of_speakers is not None %}
                                         {{ language.number_of_speakers|intcomma }} 人
                                     {% else %}
                                         数据未知
@@ -85,12 +85,8 @@
                             <div class="detail-item">
                                 <span class="detail-label">使用者趋势</span>
                                 <span class="detail-value">
-                                    {% if language.speaker_trends == 'increasing' %}
-                                        <span style="color: #10b981;">📈 增长</span>
-                                    {% elif language.speaker_trends == 'decreasing' %}
-                                        <span style="color: #ef4444;">📉 下降</span>
-                                    {% elif language.speaker_trends == 'stable' %}
-                                        <span style="color: #0f766e;">➡️ 稳定</span>
+                                    {% if speaker_trend_label %}
+                                        <span style="color: {{ speaker_trend_color }};">{{ speaker_trend_icon }} {{ speaker_trend_label }}</span>
                                     {% else %}
                                         数据未知
                                     {% endif %}
@@ -113,8 +109,8 @@
                             <div class="detail-item">
                                 <span class="detail-label">代际传承</span>
                                 <span class="detail-value">
-                                    {% if language.intergenerational_transmission %}
-                                        {{ language.intergenerational_transmission }}
+                                    {% if transmission_label %}
+                                        {{ transmission_label }}
                                     {% else %}
                                         数据未知
                                     {% endif %}
@@ -274,21 +270,21 @@
                                 <div class="vitality-dim">
                                     <span>代际传承</span>
                                     <strong>
-                                        {% if vitality_info.transmission %}等级 {{ vitality_info.transmission.level }}{% else %}暂无{% endif %}
+                                        {% if vitality_info.transmission_label %}{{ vitality_info.transmission_label }}{% else %}暂无{% endif %}
                                     </strong>
                                     <p>{{ vitality_info.transmission.description|default:"暂无说明"|truncatechars:80 }}</p>
                                 </div>
                                 <div class="vitality-dim">
                                     <span>使用者趋势</span>
                                     <strong>
-                                        {% if vitality_info.trend %}等级 {{ vitality_info.trend.level }}{% else %}暂无{% endif %}
+                                        {% if vitality_info.trend_label %}{{ vitality_info.trend_label }}{% else %}暂无{% endif %}
                                     </strong>
                                     <p>{{ vitality_info.trend.description|default:"暂无说明"|truncatechars:80 }}</p>
                                 </div>
                                 <div class="vitality-dim">
                                     <span>使用领域</span>
                                     <strong>
-                                        {% if vitality_info.domain %}等级 {{ vitality_info.domain.level }}{% else %}暂无{% endif %}
+                                        {% if vitality_info.domain_label %}{{ vitality_info.domain_label }}{% else %}暂无{% endif %}
                                     </strong>
                                     <p>{{ vitality_info.domain.description|default:"暂无说明"|truncatechars:80 }}</p>
                                 </div>
@@ -311,7 +307,7 @@
                                     <span>使用者</span>
                                 </div>
                                 <div>
-                                    <strong>{% if speaker.ethnic_population %}{{ speaker.ethnic_population|intcomma }}{% else %}—{% endif %}</strong>
+                                    <strong>{% if speaker.ethnic_population is not None %}{{ speaker.ethnic_population|intcomma }}{% else %}—{% endif %}</strong>
                                     <span>族群人口</span>
                                 </div>
                                 <div>

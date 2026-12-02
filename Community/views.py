@@ -21,6 +21,7 @@ from Community.constants import (
     COMMUNITY_USER_POSTS_LIMIT,
     COMMUNITY_USER_REPLIES_LIMIT,
     COMMUNITY_USER_COLLECTS_LIMIT,
+    COMMUNITY_USER_DRAFTS_LIMIT,
     COMMUNITY_PAGE_SIZE,
     COMMUNITY_MAX_PAGE_SIZE,
 )
@@ -30,7 +31,7 @@ from .forms import PostForm, ReplyForm, ReportForm, SearchForm
 from .services import (
     increment_view, save_post, delete_post_data, search_posts_hybrid,
     get_recommendations, get_mutual_follows, get_follow_network, _log_action,
-    refresh_tag_counts, _neo4j_ok,
+    refresh_tag_counts, _neo4j_ok, set_reply_visibility,
 )
 
 logger = logging.getLogger(__name__)
@@ -233,9 +234,12 @@ def post_detail(request, post_id):
     # ChromaDB 语义推荐：相似帖子
     similar_posts = []
     rec_scores = {}
+    # 'semantic'：ChromaDB 实际推荐；'fallback'：语义服务不可用，退化为同分类/标签推荐
+    related_posts_source = 'fallback'
     try:
         from .nosql_services import ChromaService
         recs = ChromaService.get_recommendations(post_id=post.id, n_results=COMMUNITY_RELATED_POSTS_LIMIT)
+        related_posts_source = 'semantic'
         if recs:
             rec_ids = [r['post_id'] for r in recs if r.get('post_id') != post.id and r.get('post_id')]
             for r in recs:
@@ -281,6 +285,7 @@ def post_detail(request, post_id):
         'post': post,
         'replies': replies_with_children,
         'related_posts': similar_posts,
+        'related_posts_source': related_posts_source,
         'is_liked': is_liked,
         'is_collected': is_collected,
         'is_following_author': is_following_author,
@@ -338,7 +343,12 @@ def create_post(request):
                     msg_type='system',
                     content='您的帖子已提交，等待审核通过后将自动发布。'
                 )
-                return redirect('Community:community_home')
+                flash_messages.success(
+                    request,
+                    '帖子已提交审核，审核通过后才会公开发布。'
+                    '可在「我的主页 → 草稿/审核中」查看进度。'
+                )
+                return redirect('Community:user_profile', user_id=user.username)
     else:
         form = PostForm()
 
@@ -577,16 +587,14 @@ def delete_reply(request, reply_id):
     if reply.is_deleted:
         return JsonResponse({'success': False, 'message': '回复已被删除'})
 
-    reply.is_deleted = True
-    reply.save()
-    reply.post.decrement_reply()
-
-    # 以 MySQL 为准重建 MongoDB 评论
+    # 统一走「改状态 → 重建 Mongo 快照 → 重算 reply_count」，失败即整体回滚
     try:
-        from .nosql_services import MongoService
-        MongoService.rebuild_comments(reply.post_id)
+        set_reply_visibility(reply, visible=False)
     except Exception:
-        logger.warning('MongoDB 评论同步失败', exc_info=True)
+        logger.exception('删除回复失败：快照重建异常 reply_id=%s', reply.id)
+        return JsonResponse(
+            {'success': False, 'message': '删除失败，请稍后重试'}, status=500
+        )
 
     return JsonResponse({'success': True, 'message': '删除成功'})
 
@@ -599,6 +607,12 @@ def user_profile(request, user_id):
 
     is_own_profile = bool(user and user.username == profile_user.username)
     posts = Post.objects.filter(author=profile_user, status='published').order_by('-created_at')
+    # 草稿 / 审核中 / 被拒绝的帖子只对本人展示，避免“发帖后消失”
+    draft_posts = Post.objects.none()
+    if is_own_profile:
+        draft_posts = Post.objects.filter(author=profile_user).exclude(
+            status='published'
+        ).select_related('category').order_by('-created_at')[:COMMUNITY_USER_DRAFTS_LIMIT]
     replies = Reply.objects.filter(author=profile_user, is_deleted=False).order_by('-created_at')
     collects = Collect.objects.filter(user=profile_user).order_by('-created_at') if is_own_profile else Collect.objects.none()
 
@@ -669,6 +683,7 @@ def user_profile(request, user_id):
         'profile': getattr(profile_user, 'profile', None),
         'is_own_profile': is_own_profile,
         'posts': page_obj,
+        'draft_posts': draft_posts,
         'replies': replies[:COMMUNITY_USER_REPLIES_LIMIT],
         'collects': collects[:COMMUNITY_USER_COLLECTS_LIMIT],
         'footprint_items': footprint_items[:15],
@@ -760,6 +775,8 @@ def messages(request):
         'name': name,
         'username': username,
         'messages': page_obj,
+        'paginator': paginator,
+        'page_numbers': pagination_window(page_obj.number, paginator.num_pages),
         'unread_count': unread_count,
     }
     return render(request, 'community/messages.html', context)
@@ -782,8 +799,12 @@ def search_posts(request):
 
     posts = Post.objects.filter(status='published').select_related('author', 'category').prefetch_related('tags')
     keyword = ''
+    category = ''
+    tags = ''
     search_scores = {}  # post_id -> similarity score
     search_sources = {}  # post_id -> 'semantic' / 'keyword'
+    # 'hybrid'：语义检索实际参与；'keyword'：仅关键词匹配（语义服务不可用时降级）
+    search_mode = 'keyword'
 
     if form.is_valid():
         keyword = form.cleaned_data.get('keyword', '')
@@ -794,7 +815,11 @@ def search_posts(request):
             # 混合搜索：ChromaDB 语义搜索 + MySQL 精确匹配
             try:
                 from .services import search_posts_hybrid
-                hybrid_results = search_posts_hybrid(keyword, category=category, tag=tags, limit=30)
+                hybrid_status = {}
+                hybrid_results = search_posts_hybrid(
+                    keyword, category=category, tag=tags, limit=30, status=hybrid_status)
+                if hybrid_status.get('semantic'):
+                    search_mode = 'hybrid'
                 if hybrid_results:
                     post_ids = [r['post_id'] for r in hybrid_results]
                     # 记录每个帖子的匹配分数与来源
@@ -827,6 +852,8 @@ def search_posts(request):
         _log_action(user, 'search', extra={'keyword': keyword})
 
     # 只在没有关键词时按时间排序
+    # 兜底用途：前端 input 已加 required 拦截空提交，但直接拼接 URL、旧客户端
+    # 或只按分类/标签浏览时仍可能没有关键词，这里展示最新帖子而不是报错。
     if not keyword:
         posts = posts.order_by('-created_at')
 
@@ -864,6 +891,9 @@ def search_posts(request):
         'posts': page_obj,
         'page_numbers': pagination_window(page_obj.number, paginator.num_pages),
         'keyword': keyword,
+        'selected_category': category,
+        'selected_tags': tags,
+        'search_mode': search_mode,
         'unread_count': unread_count,
     }
     return render(request, 'community/search.html', context)
@@ -1015,6 +1045,12 @@ def moderate_content(request):
     if not all([content_type, content_id, action]):
         return JsonResponse({'success': False, 'message': '参数不完整'}, status=400)
 
+    if content_type not in ('post', 'reply'):
+        return JsonResponse({'success': False, 'message': '不支持的内容类型'}, status=400)
+
+    if action not in ('approve', 'reject', 'hide', 'restore'):
+        return JsonResponse({'success': False, 'message': '不支持的审核动作'}, status=400)
+
     if content_type == 'post':
         try:
             content = Post.objects.get(pk=content_id)
@@ -1026,46 +1062,52 @@ def moderate_content(request):
         except Reply.DoesNotExist:
             return JsonResponse({'success': False, 'message': '回复不存在'}, status=404)
 
-    # 记录审核操作
-    ContentModeration.objects.create(
-        content_type=content_type,
-        content_id=content_id,
-        moderator=user,
-        action=action,
-        reason=reason
-    )
+    # 审核记录、状态变更、快照重建、计数重算必须在同一事务内完成
+    try:
+        with transaction.atomic():
+            if content_type == 'post':
+                if action == 'approve':
+                    content.status = 'published'
+                    content.needs_moderation = False
+                    content.moderation_queue = 'approved'
+                elif action == 'reject':
+                    content.status = 'hidden'
+                    content.needs_moderation = False
+                    content.moderation_queue = 'rejected'
+                elif action == 'hide':
+                    content.status = 'hidden'
+                else:  # restore
+                    content.status = 'published'
+                    content.needs_moderation = False
+                content.save()
+                refresh_tag_counts(content.tags.all())
+                # 语义索引与 Mongo 快照跟随可见性：隐藏/拒绝要清理，否则仍会被召回
+                if action in ('reject', 'hide'):
+                    transaction.on_commit(
+                        lambda pid=content.pk: delete_post_data(pid)
+                    )
+                else:
+                    transaction.on_commit(
+                        lambda p=content: save_post(p)
+                    )
+            else:
+                # 回复：reject / hide 隐藏，approve / restore 恢复可见
+                set_reply_visibility(content, visible=action in ('approve', 'restore'))
 
-    # 执行操作
-    if action == 'approve':
-        if content_type == 'post':
-            content.status = 'published'
-            content.needs_moderation = False
-            content.moderation_queue = 'approved'
-        content.save()
-    elif action == 'reject':
-        if content_type == 'post':
-            content.status = 'hidden'
-            content.needs_moderation = False
-            content.moderation_queue = 'rejected'
-        else:
-            content.is_deleted = True
-        content.save()
-    elif action == 'hide':
-        if content_type == 'post':
-            content.status = 'hidden'
-        else:
-            content.is_deleted = True
-        content.save()
-    elif action == 'restore':
-        if content_type == 'post':
-            content.status = 'published'
-            content.needs_moderation = False
-        else:
-            content.is_deleted = False
-        content.save()
-
-    if content_type == 'post':
-        refresh_tag_counts(content.tags.all())
+            ContentModeration.objects.create(
+                content_type=content_type,
+                content_id=content_id,
+                moderator=user,
+                action=action,
+                reason=reason
+            )
+    except Exception:
+        logger.exception(
+            '审核操作失败 type=%s id=%s action=%s', content_type, content_id, action
+        )
+        return JsonResponse(
+            {'success': False, 'message': '操作失败，内容状态未变更'}, status=500
+        )
 
     # 发送通知
     if action in ['approve', 'reject', 'hide']:
@@ -1137,10 +1179,13 @@ def report_action(request):
                     moderator=user, action='hide', reason=report.description,
                 )
                 refresh_tag_counts(report.post.tags.all())
+                # 与审核队列同口径：隐藏后清理语义索引与 Mongo 快照，避免仍被语义搜索召回
+                transaction.on_commit(
+                    lambda pid=report.post_id: delete_post_data(pid)
+                )
             elif report.reply:
-                report.reply.is_deleted = True
-                report.reply.save(update_fields=['is_deleted'])
-                report.reply.post.decrement_reply()
+                # 复用统一回复隐藏流程：改状态 + 重建 Mongo 快照 + 重算 reply_count
+                set_reply_visibility(report.reply, visible=False)
                 ContentModeration.objects.create(
                     content_type='reply', content_id=report.reply_id,
                     moderator=user, action='hide', reason=report.description,

@@ -31,7 +31,7 @@
                         <a href="{% url 'Community:post_detail' post_id=post.id %}">{{ post.title }}</a>
                         {% if post.is_pinned %}<span class="badge bg-danger ms-2">置顶</span>{% endif %}
                     </h5>
-                    <p class="text-muted">{{ post.content|truncatewords:30 }}</p>
+                    <p class="post-preview text-muted">{{ post.content|truncatechars:160 }}</p>
                     <small class="text-muted">
                         <i class="bi bi-person me-1"></i>{{ post.author.name }}
                         <i class="bi bi-clock ms-2 me-1"></i>{{ post.created_at|date:"Y-m-d" }}

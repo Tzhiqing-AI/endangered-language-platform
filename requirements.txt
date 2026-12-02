@@ -25,6 +25,12 @@ Pillow==11.1.0
 djangorestframework==3.16.1
 coreapi==2.3.3
 
+# 批量导入（Dashboard/import_parsers.py 延迟导入）
+# .xlsx/.xlsm 读用 openpyxl；.xls（旧版 Excel）读用 xlrd。
+# 纯文本格式（csv/txt/tsv/md/json）不依赖任何第三方包。
+openpyxl==3.1.5
+xlrd==2.0.1
+
 # OpenAI / Moonshot
 openai==1.70.0
 

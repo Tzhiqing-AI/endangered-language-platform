@@ -236,6 +236,20 @@
         border-left: 3px solid var(--accent-500);
     }
 
+    /* 分页“加载更多”：首屏只渲染前 200 条，避免三千多个列表项拖慢交互 */
+    .lang-list-more {
+        padding: 0.7rem 0.875rem;
+        text-align: center;
+        font-size: 0.78rem;
+        color: var(--accent-500);
+        cursor: pointer;
+        border-bottom: 1px solid #f1f5f9;
+    }
+
+    .lang-list-more:hover {
+        background: var(--primary-100);
+    }
+
     .lang-dot {
         width: 10px;
         height: 10px;
@@ -387,6 +401,8 @@
         flex-direction: column;
         gap: 1rem;
         z-index: 100;
+        /* 绝对定位 + width:auto 时宽度取“可用宽度”，风险面板底部的长说明会把面板撑到整幅地图宽 */
+        max-width: min(420px, calc(100% - 2rem));
     }
 
     .panel-card {
@@ -480,6 +496,27 @@
         color: var(--accent-500);
     }
 
+    /* 风险面板空状态：搜索/筛选无命中时替代空的 Top 列表 */
+    .risk-top-empty {
+        font-size: 0.78rem;
+        color: var(--primary-500);
+        line-height: 1.45;
+    }
+
+    /* 聚合组件加载失败提示：不让兜底的有限点位“无声”降级 */
+    .map-fallback-notice {
+        position: absolute;
+        left: 1rem;
+        top: 1rem;
+        z-index: 110;
+        padding: 0.45rem 0.7rem;
+        border-radius: 8px;
+        font-size: 0.75rem;
+        color: #92400e;
+        background: rgba(245,158,11,0.16);
+        box-shadow: 0 2px 8px rgba(15,23,42,0.12);
+    }
+
     .risk-top-score {
         flex-shrink: 0;
         font-weight: 700;
@@ -522,12 +559,12 @@
         white-space: nowrap;
     }
 
-    /* 语言详情面板 */
+    /* 语言详情面板；右侧留出缩放控件宽度，避免遮挡 +/- */
     .lang-detail-panel {
         position: absolute;
         bottom: 1rem;
         left: 1rem;
-        right: 1rem;
+        right: 4.5rem;
         background: rgba(255,255,255,0.95);
         backdrop-filter: blur(10px);
         border-radius: 16px;

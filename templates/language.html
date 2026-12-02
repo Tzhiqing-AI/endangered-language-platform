@@ -5,7 +5,7 @@
 {% block title %}濒危语言科普 - 濒危语言保护平台{% endblock %}
 
 {% block extra_css %}
-<link rel="stylesheet" href="{% static 'css/language_home.css' %}">
+<link rel="stylesheet" href="{% static 'css/language_home.css' %}?v={{ static_version }}">
 {% endblock %}
 
 {% block content %}
@@ -17,7 +17,7 @@
             <i class="bi bi-globe hero-icon"></i>
             <h1 class="hero-title">让每一种语言，<span>都被听见</span></h1>
         </div>
-        <p class="hero-subtitle">从 {{ total_languages }} 种语言出发，探索正在消失的声音、文字与世界观</p>
+        <p class="hero-subtitle">从 {{ distinct_languages }} 种语言出发，探索正在消失的声音、文字与世界观</p>
         <div class="hero-links">
             <a href="{% url 'Dashboard:language_visualization' %}" class="hero-link primary">
                 <i class="bi bi-stars"></i> 走进语言洞察
@@ -34,17 +34,20 @@
     <div class="stat-card">
         <div class="stat-icon"><i class="bi bi-globe2"></i></div>
         <div class="stat-number">{{ total_languages }}</div>
-        <div class="stat-label">收录语言</div>
+        <div class="stat-label">收录语言记录</div>
+        <div style="font-size: 0.72rem; color: #64748b; margin-top: 0.15rem;">去重后 {{ distinct_languages }} 种</div>
     </div>
     <div class="stat-card">
         <div class="stat-icon"><i class="bi bi-exclamation-triangle"></i></div>
         <div class="stat-number">{{ endangered_count }}</div>
-        <div class="stat-label">濒危语言</div>
+        <div class="stat-label">UNESCO 濒危五级</div>
+        <div style="font-size: 0.72rem; color: #64748b; margin-top: 0.15rem;">不含安全 / 复苏 / 未分类</div>
     </div>
     <div class="stat-card">
         <div class="stat-icon"><i class="bi bi-people"></i></div>
         <div class="stat-number">{{ total_speakers|intcomma }}</div>
         <div class="stat-label">使用人数</div>
+        <div style="font-size: 0.72rem; color: #64748b; margin-top: 0.15rem;">同名语言去重 · 不含主流大语种</div>
     </div>
     <div class="stat-card">
         <div class="stat-icon"><i class="bi bi-geo-alt"></i></div>
@@ -74,7 +77,7 @@
             </div>
             <div class="info-card-body">
                 <p>根据联合国教科文组织的数据，全球有超过<span class="stat-tag">7000种</span>语言，其中约<span class="stat-tag">40%</span>的语言处于濒临消失的状态。在6000多种现存语言中，<span class="stat-tag">607种</span>不安全，<span class="stat-tag">632种</span>危险，<span class="stat-tag">502种</span>非常危险，<span class="stat-tag">538种</span>情况危急，<span class="stat-tag">200多种</span>语言已在最近三代人的期间内灭绝。</p>
-                <p style="margin-top: 1rem;">本系统目前已收录 <span class="stat-tag">{{ total_languages }}种</span> 濒危语言数据，覆盖 <span class="stat-tag">{{ family_count }}个</span> 语系，分布于 <span class="stat-tag">{{ country_count }}个</span> 国家和地区。</p>
+                <p style="margin-top: 1rem;">本系统目前已收录 <span class="stat-tag">{{ total_languages }}条</span> 语言记录（按名称去重后 <span class="stat-tag">{{ distinct_languages }}种</span>），覆盖 <span class="stat-tag">{{ family_count }}个</span> 语系，分布于 <span class="stat-tag">{{ country_count }}个</span> 国家和地区。</p>
             </div>
         </div>
 
@@ -159,7 +162,7 @@
                 <h2 class="info-card-title">濒危语言分布</h2>
             </div>
             <div class="info-card-body">
-                <p><span class="stat-tag">印度、美国、巴西、印度尼西亚和墨西哥</span>是濒危语言最多的国家。在<span class="stat-tag">澳大利亚</span>，有108种语言属于不同程度的濒危语言类别。在<span class="stat-tag">法国</span>有26种语言濒危。这些语言的消失不仅意味着沟通工具的丧失，更代表着独特的文化、知识和世界观的永久消逝。</p>
+                <p><span class="stat-tag">澳大利亚、巴布亚新几内亚、印度尼西亚、印度和巴西</span>是濒危语言最多的国家。其中<span class="stat-tag">澳大利亚</span>有{{ australia_count }}种语言属于不同程度的濒危语言类别。在<span class="stat-tag">法国</span>有{{ france_count }}种语言濒危。这些语言的消失不仅意味着沟通工具的丧失，更代表着独特的文化、知识和世界观的永久消逝。</p>
             </div>
         </div>
 
@@ -171,8 +174,8 @@
             </div>
             <div class="info-card-body">
                 <p>联合国教科文组织将濒危语言分为五个级别：<span class="stat-tag" style="background: rgba(251, 191, 36, 0.15); color: #d97706;">不安全</span>、<span class="stat-tag" style="background: rgba(249, 115, 22, 0.15); color: #ea580c;">危险</span>、<span class="stat-tag" style="background: rgba(239, 68, 68, 0.15); color: #dc2626;">濒危</span>、<span class="stat-tag" style="background: rgba(153, 27, 27, 0.15); color: #991b1b;">垂危</span>和<span class="stat-tag" style="background: rgba(0, 0, 0, 0.1); color: #374151;">灭绝</span>。本系统以这套五级作为主分类。</p>
-                <p style="margin-top: 1rem;">本系统实际数据：<span class="stat-tag" style="background: rgba(251, 191, 36, 0.15); color: #d97706;">不安全 {{ chart_data.unsafe }}种</span>、<span class="stat-tag" style="background: rgba(249, 115, 22, 0.15); color: #ea580c;">危险 {{ chart_data.danger }}种</span>、<span class="stat-tag" style="background: rgba(239, 68, 68, 0.15); color: #dc2626;">濒危 {{ chart_data.endangered }}种</span>、<span class="stat-tag" style="background: rgba(153, 27, 27, 0.15); color: #991b1b;">垂危 {{ chart_data.seriously_endangered }}种</span>、<span class="stat-tag" style="background: rgba(0, 0, 0, 0.1); color: #374151;">灭绝 {{ chart_data.extinct }}种</span>；另有<span class="stat-tag" style="background: rgba(251, 191, 36, 0.15); color: #d97706;">复苏 {{ chart_data.legacy_awakening }}种</span>、<span class="stat-tag" style="background: rgba(100, 116, 139, 0.12); color: #475569;">未分类 {{ chart_data.unknown }}种</span>。</p>
-                <p style="margin-top: 1rem; color: #64748b; font-size: 0.9rem;">ELCat 源库使用自己的简化分级：高危 {{ chart_data.high }}种、中危 {{ chart_data.mid }}种、低危 {{ chart_data.low }}种、休眠 {{ chart_data.dormant }}种、复苏 {{ chart_data.awakening }}种。两套体系已按 UNESCO 原始分级自动对照，页面不会再把有数据的语言显示为“未知”。</p>
+                <p style="margin-top: 1rem;">本系统实际数据：<span class="stat-tag" style="background: rgba(251, 191, 36, 0.15); color: #d97706;">不安全 {{ risk_batches.unsafe }}条</span>、<span class="stat-tag" style="background: rgba(249, 115, 22, 0.15); color: #ea580c;">危险 {{ risk_batches.danger }}条</span>、<span class="stat-tag" style="background: rgba(239, 68, 68, 0.15); color: #dc2626;">濒危 {{ risk_batches.endangered }}条</span>、<span class="stat-tag" style="background: rgba(153, 27, 27, 0.15); color: #991b1b;">垂危 {{ risk_batches.seriously_endangered }}条</span>、<span class="stat-tag" style="background: rgba(0, 0, 0, 0.1); color: #374151;">灭绝 {{ risk_batches.extinct }}条</span>；另有<span class="stat-tag" style="background: rgba(16, 185, 129, 0.15); color: #047857;">安全 {{ risk_batches.safe }}条</span>、<span class="stat-tag" style="background: rgba(251, 191, 36, 0.15); color: #d97706;">复苏 {{ risk_batches.awakening }}条</span>、<span class="stat-tag" style="background: rgba(100, 116, 139, 0.12); color: #475569;">未分类 {{ risk_batches.unknown }}条</span>。以上各档合计 {{ risk_total }} 条，与收录记录总数 {{ total_languages }} 条一致。</p>
+                <p style="margin-top: 1rem; color: #64748b; font-size: 0.9rem;">ELCat 源库使用自己的简化分级：高危 {{ chart_data.high }}种、中危 {{ chart_data.mid }}种、低危 {{ chart_data.low }}种、休眠 {{ chart_data.dormant }}种、复苏 {{ chart_data.awakening }}种。两套分级口径不同，对照关系仅供参照；无法对应到 UNESCO 五级的记录会归入「未分类」，因此上方可能出现未分类条目，属正常现象。</p>
             </div>
         </div>
 

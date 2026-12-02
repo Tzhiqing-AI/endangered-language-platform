@@ -179,6 +179,43 @@ class Follow(models.Model):
         return f'{self.follower.name}关注了{self.following.name}'
 
 
+class Neo4jFollowSyncTask(models.Model):
+    """Neo4j 关注关系同步的待补偿任务
+
+    同一对 (发起用户, 目标用户) 只保留一条记录，始终表示最新意图；
+    Neo4j 不可用时写入，恢复后由 flush 补偿，成功后删除。
+    """
+    ACTION_CHOICES = [
+        ('follow', '关注'),
+        ('unfollow', '取关'),
+    ]
+    STATUS_CHOICES = [
+        ('pending', '待补偿'),
+        ('abandoned', '已放弃'),
+    ]
+
+    follower_username = models.CharField('发起用户', max_length=20)
+    following_username = models.CharField('目标用户', max_length=20)
+    action = models.CharField('动作', max_length=10, choices=ACTION_CHOICES)
+    status = models.CharField('状态', max_length=10, choices=STATUS_CHOICES, default='pending')
+    attempts = models.PositiveIntegerField('补偿尝试次数', default=0)
+    last_error = models.CharField('最后错误摘要', max_length=255, blank=True, default='')
+    created_at = models.DateTimeField('创建时间', auto_now_add=True)
+    updated_at = models.DateTimeField('更新时间', auto_now=True)
+
+    class Meta:
+        db_table = 'neo4j_follow_sync_task'
+        verbose_name = 'Neo4j 关注同步补偿任务'
+        verbose_name_plural = 'Neo4j 关注同步补偿任务'
+        unique_together = ['follower_username', 'following_username']
+        indexes = [
+            models.Index(fields=['status', 'updated_at']),
+        ]
+
+    def __str__(self):
+        return f'{self.follower_username} {self.get_action_display()} {self.following_username}'
+
+
 class Message(models.Model):
     TYPE_CHOICES = [
         ('reply', '回复'),

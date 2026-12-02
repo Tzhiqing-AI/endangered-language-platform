@@ -50,7 +50,7 @@
             <form method="get" class="mb-4">
                 <div class="row g-3">
                     <div class="col-md-4">
-                        <input type="text" name="keyword" class="form-control" placeholder="输入关键词，支持语义搜索..." value="{{ form.keyword.value|default:'' }}">
+                        <input type="text" name="keyword" class="form-control" placeholder="输入关键词搜索..." value="{{ form.keyword.value|default:'' }}" required oninvalid="this.setCustomValidity('请输入搜索关键词')" oninput="this.setCustomValidity('')">
                     </div>
                     <div class="col-md-3">
                         <select name="category" class="form-select">
@@ -83,7 +83,11 @@
             {% if keyword %}
             <div class="alert alert-light border mb-3 d-flex align-items-center gap-2">
                 <i class="bi bi-cpu text-primary"></i>
+                {% if search_mode == 'hybrid' %}
                 <span>搜索方式：<strong>ChromaDB 语义检索</strong> + MySQL 关键词匹配（混合搜索）</span>
+                {% else %}
+                <span>搜索方式：MySQL 关键词匹配<span class="text-muted">（语义检索暂不可用，已降级为关键词匹配）</span></span>
+                {% endif %}
             </div>
             {% endif %}
 
@@ -98,7 +102,7 @@
                             <h5>
                                 <a href="{% url 'Community:post_detail' post_id=post.id %}">{{ post.title }}</a>
                             </h5>
-                            <p class="text-muted mb-2">{{ post.content|truncatewords:30 }}</p>
+                            <p class="post-preview text-muted mb-2">{{ post.content|truncatechars:160 }}</p>
                             <small class="text-muted">
                                 <i class="bi bi-person me-1"></i>{{ post.author.name }}
                                 <i class="bi bi-clock ms-2 me-1"></i>{{ post.created_at|date:"Y-m-d" }}
@@ -135,7 +139,7 @@
             <nav>
                 <ul class="pagination">
                     {% if posts.has_previous %}
-                    <li class="page-item"><a class="page-link" href="?page={{ posts.previous_page_number }}&keyword={{ keyword }}"><i class="bi bi-chevron-left"></i></a></li>
+                    <li class="page-item"><a class="page-link" href="?page={{ posts.previous_page_number }}{% if keyword %}&keyword={{ keyword|urlencode }}{% endif %}{% if selected_category %}&category={{ selected_category|urlencode }}{% endif %}{% if selected_tags %}&tags={{ selected_tags|urlencode }}{% endif %}"><i class="bi bi-chevron-left"></i></a></li>
                     {% else %}
                     <li class="page-item disabled"><span class="page-link"><i class="bi bi-chevron-left"></i></span></li>
                     {% endif %}
@@ -145,11 +149,11 @@
                         {% elif num == posts.number %}
                         <li class="page-item active"><span class="page-link">{{ num }}</span></li>
                         {% else %}
-                        <li class="page-item"><a class="page-link" href="?page={{ num }}&keyword={{ keyword }}">{{ num }}</a></li>
+                        <li class="page-item"><a class="page-link" href="?page={{ num }}{% if keyword %}&keyword={{ keyword|urlencode }}{% endif %}{% if selected_category %}&category={{ selected_category|urlencode }}{% endif %}{% if selected_tags %}&tags={{ selected_tags|urlencode }}{% endif %}">{{ num }}</a></li>
                         {% endif %}
                     {% endfor %}
                     {% if posts.has_next %}
-                    <li class="page-item"><a class="page-link" href="?page={{ posts.next_page_number }}&keyword={{ keyword }}"><i class="bi bi-chevron-right"></i></a></li>
+                    <li class="page-item"><a class="page-link" href="?page={{ posts.next_page_number }}{% if keyword %}&keyword={{ keyword|urlencode }}{% endif %}{% if selected_category %}&category={{ selected_category|urlencode }}{% endif %}{% if selected_tags %}&tags={{ selected_tags|urlencode }}{% endif %}"><i class="bi bi-chevron-right"></i></a></li>
                     {% else %}
                     <li class="page-item disabled"><span class="page-link"><i class="bi bi-chevron-right"></i></span></li>
                     {% endif %}
@@ -167,13 +171,21 @@
             <div class="card mb-3">
                 <div class="card-header"><i class="bi bi-cpu me-2"></i>搜索说明</div>
                 <div class="card-body">
+                    {% if keyword and search_mode != 'hybrid' %}
+                    <p class="small mb-2 text-warning"><strong>语义检索暂不可用</strong></p>
+                    <p class="small text-muted mb-2">本次搜索已降级为仅关键词匹配；语义服务恢复后，"方言保护"这类提问也能匹配到"吴语"相关帖子。</p>
+                    <hr>
+                    {% else %}
                     <p class="small mb-2"><strong>语义搜索（ChromaDB）</strong></p>
                     <p class="small text-muted">输入"方言保护"，能匹配到"吴语"相关帖子。基于中文向量模型 text2vec-base-chinese，理解词语语义。</p>
                     <hr>
+                    {% endif %}
                     <p class="small mb-2"><strong>关键词匹配（MySQL）</strong></p>
                     <p class="small text-muted">传统的 LIKE 模糊匹配，精确查找包含关键词的帖子。</p>
+                    {% if not keyword or search_mode == 'hybrid' %}
                     <hr>
                     <p class="small text-muted mb-0">两种方式结果自动合并去重，语义匹配优先展示。</p>
+                    {% endif %}
                 </div>
             </div>
         </div>

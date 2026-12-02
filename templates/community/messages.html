@@ -44,6 +44,39 @@
                 </div>
                 {% endfor %}
             </div>
+
+            <!-- 分页 -->
+            {% if messages.has_other_pages %}
+            <nav style="margin-top: 2rem;">
+                <ul class="pagination justify-content-center">
+                    {% if messages.has_previous %}
+                    <li class="page-item">
+                        <a class="page-link" href="?page={{ messages.previous_page_number }}"><i class="bi bi-chevron-left"></i></a>
+                    </li>
+                    {% else %}
+                    <li class="page-item disabled"><span class="page-link"><i class="bi bi-chevron-left"></i></span></li>
+                    {% endif %}
+
+                    {% for num in page_numbers %}
+                        {% if num == '...' %}
+                        <li class="page-item disabled"><span class="page-link">…</span></li>
+                        {% elif num == messages.number %}
+                        <li class="page-item active"><span class="page-link">{{ num }}</span></li>
+                        {% else %}
+                        <li class="page-item"><a class="page-link" href="?page={{ num }}">{{ num }}</a></li>
+                        {% endif %}
+                    {% endfor %}
+
+                    {% if messages.has_next %}
+                    <li class="page-item">
+                        <a class="page-link" href="?page={{ messages.next_page_number }}"><i class="bi bi-chevron-right"></i></a>
+                    </li>
+                    {% else %}
+                    <li class="page-item disabled"><span class="page-link"><i class="bi bi-chevron-right"></i></span></li>
+                    {% endif %}
+                </ul>
+            </nav>
+            {% endif %}
             {% else %}
             <div class="alert alert-info">
                 <i class="bi bi-inbox me-2"></i>暂无消息

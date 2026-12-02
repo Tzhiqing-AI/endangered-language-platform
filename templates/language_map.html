@@ -4,7 +4,7 @@
 {% block title %}互动式语言地图 - 濒危语言保护平台{% endblock %}
 
 {% block extra_css %}
-<link rel="stylesheet" href="{% static 'css/language_map.css' %}">
+<link rel="stylesheet" href="{% static 'css/language_map.css' %}?v={{ static_version }}">
 {% endblock %}
 
 {% block content %}
@@ -87,7 +87,7 @@
         </div>
 
         <div class="map-container">
-            <div id="languageMap"></div>
+            <div id="languageMap" data-total-languages="{{ total_languages }}"></div>
 
             <!-- 右侧面板 -->
             <div class="map-panels">
@@ -151,7 +151,8 @@
                     <div class="risk-calibration-note" id="riskCalibrationNote"></div>
                     <div class="panel-title" style="margin-top:0.9rem;">高危概率最高</div>
                     <ol class="risk-top-list" id="riskTopList"></ol>
-                    <p class="risk-note">数值是校准后的 <strong>P(≥高危)</strong>，即濒危 / 垂危 / 灭绝三类的累积概率（0–100%），不是 0–100 的旧风险分数；50% 为分档界。颜色：绿=低风险、琥珀=中风险、红=高风险；圆点越大代表概率越高。点击上方列表可定位到对应语言。</p>
+                    <p class="risk-note">数值是校准后的 <strong>P(≥高危)</strong>，即濒危 / 垂危 / 灭绝三类的累积概率（0–100%）；<span id="riskThresholdText">{{ risk_threshold_pct }}</span>% 为分档界。颜色：绿=低风险、琥珀=中风险、红=高风险。单点模式下圆点越大代表概率越高；聚合视图下气泡的大小与数字代表该区域的语言数量，颜色取簇内最高风险档。点击上方列表可定位到对应语言。</p>
+                    <p class="risk-note" id="riskScopeNote"></p>
                 </div>
             </div>
 
@@ -217,5 +218,5 @@ try {
 <script type="text/javascript" src="https://webapi.amap.com/maps?v=1.4.15&key={{ amap_js_key }}"></script>
 {% endif %}
 
-<script src="{% static 'js/language_map.js' %}"></script>
+<script src="{% static 'js/language_map.js' %}?v={{ static_version }}"></script>
 {% endblock %}

@@ -63,11 +63,23 @@
         font-weight: 600;
         color: #1e293b;
         margin-bottom: 0.5rem;
+        display: -webkit-box;
+        -webkit-line-clamp: 2;
+        -webkit-box-orient: vertical;
+        overflow: hidden;
+        overflow-wrap: break-word;
+        word-break: break-word;
     }
 
     .memory-target {
         color: #475569;
         margin-bottom: 0.75rem;
+        display: -webkit-box;
+        -webkit-line-clamp: 2;
+        -webkit-box-orient: vertical;
+        overflow: hidden;
+        overflow-wrap: break-word;
+        word-break: break-word;
     }
 
     .memory-meta {
@@ -124,7 +136,7 @@
     <div class="container">
         <div class="memory-card">
             <div class="memory-card-header">
-                <span><i class="bi bi-collection"></i> 翻译记录 ({{ memories|length }})</span>
+                <span><i class="bi bi-collection"></i> 翻译记录 ({{ total_count }})</span>
                 <div class="d-flex gap-2">
                     <a href="{% url 'Dashboard:glossary_manage' %}" class="btn btn-sm btn-outline-primary">
                         <i class="bi bi-book"></i> 术语库
@@ -137,8 +149,8 @@
             {% if memories %}
                 {% for memory in memories %}
                 <div class="memory-item">
-                    <div class="memory-source">{{ memory.source_text|truncatewords:50 }}</div>
-                    <div class="memory-target">{{ memory.translated_text|truncatewords:50 }}</div>
+                    <div class="memory-source">{{ memory.source_text|truncatechars:120 }}</div>
+                    <div class="memory-target">{{ memory.translated_text|truncatechars:120 }}</div>
                     <div class="memory-meta">
                         <span><i class="bi bi-clock"></i> {{ memory.created_at|date:"Y-m-d H:i" }}</span>
                         <span><i class="bi bi-arrow-repeat"></i> 使用 {{ memory.usage_count }} 次</span>
@@ -154,6 +166,37 @@
                     </div>
                 </div>
                 {% endfor %}
+                {% if memories.has_other_pages %}
+                <nav style="padding: 1.25rem 1.5rem;">
+                    <ul class="pagination justify-content-center mb-0">
+                        {% if memories.has_previous %}
+                        <li class="page-item">
+                            <a class="page-link" href="?page={{ memories.previous_page_number }}"><i class="bi bi-chevron-left"></i></a>
+                        </li>
+                        {% else %}
+                        <li class="page-item disabled"><span class="page-link"><i class="bi bi-chevron-left"></i></span></li>
+                        {% endif %}
+
+                        {% for num in page_numbers %}
+                            {% if num == '...' %}
+                            <li class="page-item disabled"><span class="page-link">…</span></li>
+                            {% elif num == memories.number %}
+                            <li class="page-item active"><span class="page-link">{{ num }}</span></li>
+                            {% else %}
+                            <li class="page-item"><a class="page-link" href="?page={{ num }}">{{ num }}</a></li>
+                            {% endif %}
+                        {% endfor %}
+
+                        {% if memories.has_next %}
+                        <li class="page-item">
+                            <a class="page-link" href="?page={{ memories.next_page_number }}"><i class="bi bi-chevron-right"></i></a>
+                        </li>
+                        {% else %}
+                        <li class="page-item disabled"><span class="page-link"><i class="bi bi-chevron-right"></i></span></li>
+                        {% endif %}
+                    </ul>
+                </nav>
+                {% endif %}
             {% else %}
                 <div class="empty-state">
                     <div class="empty-icon"><i class="bi bi-journal-bookmark"></i></div>

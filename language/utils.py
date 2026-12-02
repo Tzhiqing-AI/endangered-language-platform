@@ -2,8 +2,10 @@ from django.http import JsonResponse
 from functools import wraps
 from django.shortcuts import redirect
 from django.contrib.auth import logout
+from django.contrib import messages
 from django.core.cache import cache
 from django.utils.html import escape
+from django.utils.http import url_has_allowed_host_and_scheme
 import bleach
 import time
 
@@ -89,6 +91,13 @@ def _client_ip(request):
     return request.META.get('REMOTE_ADDR', 'unknown')
 
 
+def _is_json_request(request):
+    """前端 AJAX / API 调用才返回 JSON；普通表单与页面请求走消息提示。"""
+    if request.headers.get('X-Requested-With') == 'XMLHttpRequest':
+        return True
+    return 'application/json' in request.headers.get('Accept', '')
+
+
 def rate_limit(max_requests=10, window_seconds=60, methods=('POST',)):
     """
     速率限制装饰器
@@ -125,11 +134,26 @@ def rate_limit(max_requests=10, window_seconds=60, methods=('POST',)):
 
             if count > max_requests:
                 remaining_time = int(window_seconds - (current_time - window_start))
-                return JsonResponse({
-                    'status': 'error',
-                    'message': f'请求过于频繁，请 {max(remaining_time, 1)} 秒后重试',
-                    'retry_after': max(remaining_time, 1)
-                }, status=429)
+                retry_after = max(remaining_time, 1)
+                message = f'请求过于频繁，请 {retry_after} 秒后重试'
+
+                # AJAX / API 请求返回 JSON；普通表单提交回到来源页并给出可读提示
+                if _is_json_request(request):
+                    return JsonResponse({
+                        'status': 'error',
+                        'message': message,
+                        'retry_after': retry_after
+                    }, status=429)
+
+                messages.error(request, message)
+                referer = request.META.get('HTTP_REFERER')
+                if referer and url_has_allowed_host_and_scheme(
+                    referer,
+                    allowed_hosts={request.get_host()},
+                    require_https=request.is_secure(),
+                ):
+                    return redirect(referer)
+                return redirect('/')
 
             response = view_func(request, *args, **kwargs)
             if isinstance(response, JsonResponse):

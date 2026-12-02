@@ -143,18 +143,24 @@
 
         .meteor {
             position: absolute;
-            width: 120px;
-            height: 1px;
-            background: linear-gradient(90deg, rgba(226, 232, 240, 0.7), transparent);
+            width: 220px;
+            height: 2px;
+            background: linear-gradient(90deg,
+                rgba(248, 250, 252, 0.98) 0%,
+                rgba(226, 232, 240, 0.62) 18%,
+                rgba(203, 213, 225, 0.28) 55%,
+                rgba(203, 213, 225, 0) 100%);
+            box-shadow: 0 0 7px rgba(226, 232, 240, 0.35);
             transform: rotate(-35deg);
             opacity: 0;
             animation: meteorFly 9s infinite ease-in;
         }
 
+        /* 位移按 atan(306/440) ≈ 34.8° 与 rotate(-35deg) 对齐，速度与原来一致 */
         @keyframes meteorFly {
             0% { opacity: 0; transform: translate(0, 0) rotate(-35deg); }
-            6% { opacity: 0.7; }
-            18% { opacity: 0; transform: translate(-360px, 250px) rotate(-35deg); }
+            7% { opacity: 0.92; }
+            22% { opacity: 0; transform: translate(-440px, 306px) rotate(-35deg); }
             100% { opacity: 0; }
         }
 
@@ -452,8 +458,16 @@
         <div class="grid"></div>
         <div class="orbit"></div>
         <div id="starLayer"></div>
-        <div class="meteor" style="top: 18%; left: 72%; animation-delay: 2s;"></div>
-        <div class="meteor" style="top: 8%; left: 54%; animation-delay: 10s;"></div>
+        <div class="meteor" style="top: 7%;  left: 34%; animation-delay: 0s;    animation-duration: 9.2s;"></div>
+        <div class="meteor" style="top: 4%;  left: 52%; animation-delay: 6.5s;  animation-duration: 8.8s;"></div>
+        <div class="meteor" style="top: 9%;  left: 70%; animation-delay: 12.9s; animation-duration: 9.6s;"></div>
+        <div class="meteor" style="top: 5%;  left: 90%; animation-delay: 2.4s;  animation-duration: 9s;"></div>
+        <div class="meteor" style="top: 20%; left: 96%; animation-delay: 18.5s; animation-duration: 9.4s;"></div>
+        <div class="meteor" style="top: 42%; left: 86%; animation-delay: 8.1s;  animation-duration: 10s;"></div>
+        <div class="meteor" style="top: 62%; left: 92%; animation-delay: 15s;   animation-duration: 8.9s;"></div>
+        <div class="meteor" style="top: 38%; left: 8%;  animation-delay: 4.2s;  animation-duration: 9.8s;"></div>
+        <div class="meteor" style="top: 72%; left: 12%; animation-delay: 11.2s; animation-duration: 9.1s;"></div>
+        <div class="meteor" style="top: 86%; left: 28%; animation-delay: 21s;   animation-duration: 9.5s;"></div>
     </div>
 
     <main class="stage">

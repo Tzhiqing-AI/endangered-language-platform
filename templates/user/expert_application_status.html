@@ -58,7 +58,7 @@
                         <tr>
                             <td>{{ app.created_at|date:"Y-m-d H:i" }}</td>
                             <td>{{ app.get_field_display }}</td>
-                            <td>{{ app.languages|truncatewords:2 }}</td>
+                            <td>{{ app.languages|truncatechars:24 }}</td>
                             <td>
                                 {% if app.status == 'pending' %}
                                 <span class="badge bg-warning text-dark">

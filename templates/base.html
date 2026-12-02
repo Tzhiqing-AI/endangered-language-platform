@@ -10,8 +10,8 @@
     <title>{% block title %}濒危语言保护管理系统{% endblock %}</title>
 
     <link rel="icon" type="image/x-icon" href="{% static 'image/favicon.ico' %}">
-    <link rel="stylesheet" href="{% static 'bootstrap-5.3.0-alpha1-dist/css/bootstrap.min.css' %}">
-    <link rel="stylesheet" href="{% static 'bootstrap-icons-1.13.1/font/bootstrap-icons.min.css' %}">
+    <link rel="stylesheet" href="{% static 'bootstrap-5.3.0-alpha1-dist/css/bootstrap.min.css' %}?v={{ static_version }}">
+    <link rel="stylesheet" href="{% static 'bootstrap-icons-1.13.1/font/bootstrap-icons.min.css' %}?v={{ static_version }}">
 
     <style>
         :root {
@@ -199,6 +199,24 @@
         }
         .nav-link.active i {
             color: var(--accent-500);
+        }
+
+        /* 9 项导航在中等宽度下压缩：隐藏装饰图标、收窄间距，避免换行或溢出 */
+        @media (min-width: 992px) and (max-width: 1599.98px) {
+            .nav-link {
+                padding: 6px 8px;
+                gap: var(--space-1);
+                font-size: 0.875rem;
+                white-space: nowrap;
+            }
+            .nav-link i {
+                display: none;
+            }
+        }
+        @media (min-width: 992px) and (max-width: 1199.98px) {
+            .navbar-brand span {
+                display: none;
+            }
         }
 
         /* 导航栏右侧操作区 */
@@ -738,7 +756,7 @@
            ============================================ */
     </style>
     {% block extra_css %}{% endblock %}
-    <link rel="stylesheet" href="{% static 'css/phase2-theme.css' %}?v=20261031">
+    <link rel="stylesheet" href="{% static 'css/phase2-theme.css' %}?v={{ static_version }}">
 </head>
 <body>
     {% block header %}
@@ -793,6 +811,18 @@
                     <a href="{% url 'Community:community_home' %}" class="nav-link {% if request.resolver_match.namespace == 'Community' %}active{% endif %}">
                         <i class="bi bi-people"></i>
                         <span>社区论坛</span>
+                    </a>
+                </li>
+                <li class="nav-item">
+                    <a href="{% url 'Dashboard:language_map' %}" class="nav-link {% if request.resolver_match.url_name == 'language_map' %}active{% endif %}">
+                        <i class="bi bi-geo-alt"></i>
+                        <span>语言地图</span>
+                    </a>
+                </li>
+                <li class="nav-item">
+                    <a href="{% url 'Dashboard:language_samples' %}" class="nav-link {% if request.resolver_match.url_name == 'language_samples' %}active{% endif %}">
+                        <i class="bi bi-collection-play"></i>
+                        <span>语言样本</span>
                     </a>
                 </li>
             </ul>
@@ -902,7 +932,7 @@
             <li class="nav-item">
                 <a href="{% url 'Dashboard:language_visualization' %}" class="nav-link {% if request.resolver_match.url_name == 'language_visualization' %}active{% endif %}">
                     <i class="bi bi-bar-chart-line"></i>
-                    <span>数据可视化</span>
+                    <span>语言洞察</span>
                 </a>
             </li>
             <li class="nav-item">
@@ -1006,8 +1036,8 @@
         <i class="bi bi-arrow-up"></i>
     </button>
 
-    <script src="{% static 'js/jquery.min.js' %}"></script>
-    <script src="{% static 'bootstrap-5.3.0-alpha1-dist/js/bootstrap.bundle.min.js' %}"></script>
+    <script src="{% static 'js/jquery.min.js' %}?v={{ static_version }}"></script>
+    <script src="{% static 'bootstrap-5.3.0-alpha1-dist/js/bootstrap.bundle.min.js' %}?v={{ static_version }}"></script>
 
     <script>
         // 导航栏滚动效果
@@ -1132,29 +1162,37 @@
                 const href = this.getAttribute('href');
                 if (!href) return;
 
-                // 需要登录的页面路径（社区功能也需登录）
-                const loginRequiredPaths = [
+                let targetPath = href.split('?')[0];
+                if (/^https?:\/\//.test(targetPath)) {
+                    targetPath = new URL(targetPath).pathname;
+                }
+
+                // 只有真正需要登录的社区操作才拦截；帖子详情、用户主页、搜索等公开页面不拦
+                const loginRequiredPatterns = [
+                    /^\/Community\/post\/create\//,
+                    /^\/Community\/post\/\d+\/(edit|delete|reply|like|collect|report)\//,
+                    /^\/Community\/reply\/\d+\/(like|delete)\//,
+                    /^\/Community\/message\/send\//,
+                    /^\/Community\/messages\//,
+                    /^\/Community\/collections\//,
+                    /^\/Community\/moderation\//,
+                    /^\/Community\/social-graph\//,
+                    /^\/Community\/user\/[^/]+\/follow\//,
+                    /^\/Community\/api\//
+                ];
+                const dashboardLoginPaths = [
                     '/Dashboard/language_list/',
                     '/Dashboard/language_search/',
                     '/Dashboard/language_translation/',
                     '/Dashboard/language_chat/',
-                    '/Community/create/',
-                    '/Community/edit/',
-                    '/Community/delete/',
-                    '/Community/reply/',
-                    '/Community/like/',
-                    '/Community/collect/',
-                    '/Community/follow/',
-                    '/Community/messages/',
                     '/User/'
                 ];
-                // 豁免路径（首页和社区首页不需要登录）
-                const exemptPaths = ['/Dashboard/language/', '/Community/'];
 
-                const needsLogin = loginRequiredPaths.some(path => href.includes(path));
-                const isExempt = exemptPaths.some(path => href.startsWith(path));
+                const needsLogin =
+                    dashboardLoginPaths.some(path => targetPath.startsWith(path)) ||
+                    loginRequiredPatterns.some(pattern => pattern.test(targetPath));
 
-                if (needsLogin && !isExempt) {
+                if (needsLogin) {
                     e.preventDefault();
                     const modal = new bootstrap.Modal(loginRequiredModal);
                     modal.show();

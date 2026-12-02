@@ -7,8 +7,9 @@ Community 服务层
 import logging
 from django.db.models import F
 from django.conf import settings
+from django.utils import timezone
 
-from .models import Collect, Follow, Like, Message, Post, Reply
+from .models import Collect, Follow, Like, Message, Neo4jFollowSyncTask, Post, Reply
 
 logger = logging.getLogger(__name__)
 
@@ -160,6 +161,40 @@ def toggle_like(user, post=None, reply=None):
 
 
 # =============================================================================
+# 回复可见性（MySQL + MongoDB 快照 + 帖子回复数）
+# =============================================================================
+
+def set_reply_visibility(reply, visible: bool):
+    """统一回复的隐藏/恢复流程：改状态 → 重建快照 → 重算 reply_count。
+
+    三个动作（approve / reject / hide）以及作者删除回复都走这里。
+    MongoDB 重建放在 MySQL 事务内：快照重建失败会抛异常并回滚状态与计数，
+    不会留下“已隐藏但快照仍展示”或“计数已减但内容仍在”的半更新。
+    """
+    from django.db import transaction
+
+    from .nosql_services import MongoService
+
+    with transaction.atomic():
+        locked = Reply.objects.select_for_update().get(pk=reply.pk)
+        new_is_deleted = not visible
+        if locked.is_deleted != new_is_deleted:
+            locked.is_deleted = new_is_deleted
+            locked.save(update_fields=['is_deleted'])
+
+        # 以 MySQL 可见回复为准重算，避免重复审核/重复删除导致计数漂移
+        visible_count = Reply.objects.filter(
+            post_id=locked.post_id, is_deleted=False
+        ).count()
+        Post.objects.filter(pk=locked.post_id).update(reply_count=visible_count)
+
+        # 快照必须在同一事务内重建，失败则整体回滚
+        MongoService.rebuild_comments(locked.post_id)
+
+    return visible_count
+
+
+# =============================================================================
 # 收藏
 # =============================================================================
 
@@ -184,8 +219,154 @@ def toggle_collect(user, post):
 # 关注（MySQL + Neo4j 图同步）
 # =============================================================================
 
+NEO4J_SYNC_MAX_ATTEMPTS = 5
+NEO4J_SYNC_FLUSH_LIMIT = 20
+
+
+def _error_summary(exc):
+    """压缩异常信息，避免长堆栈占满 last_error 字段。"""
+    text = str(exc).strip().replace('\n', ' ')
+    return (text or type(exc).__name__)[:255]
+
+
+def _sync_follow_to_neo4j(follower, following, created):
+    """写入 Neo4j；失败时抛异常，由调用方决定是否记入补偿队列。"""
+    from .nosql_services import Neo4jService
+    Neo4jService.sync_user(follower)
+    Neo4jService.sync_user(following)
+    Neo4jService.sync_follow(follower, following, created=created)
+
+
+def _enqueue_neo4j_sync(follower_username, following_username, action, exc):
+    """记录同步意图（同一对用户只保留最新一条，进程重启不丢）。"""
+    try:
+        Neo4jFollowSyncTask.objects.update_or_create(
+            follower_username=follower_username,
+            following_username=following_username,
+            defaults={
+                'action': action,
+                'status': 'pending',
+                'attempts': 0,
+                'last_error': _error_summary(exc),
+            },
+        )
+    except Exception:
+        # 补偿队列本身写不进去时不能影响用户操作，只能记日志
+        logger.exception('写入 Neo4j 补偿队列失败: %s -> %s', follower_username, following_username)
+
+
+def _discard_neo4j_sync_task(follower_username, following_username):
+    """Neo4j 已同步成功，同一对用户的旧意图（含已放弃记录）不再需要保留。"""
+    try:
+        Neo4jFollowSyncTask.objects.filter(
+            follower_username=follower_username,
+            following_username=following_username,
+        ).delete()
+    except Exception:
+        logger.exception('清理 Neo4j 补偿任务失败: %s -> %s', follower_username, following_username)
+
+
+def pending_neo4j_sync_count():
+    """待补偿任务数（供日志与 manage.py 命令观察）。"""
+    try:
+        return Neo4jFollowSyncTask.objects.filter(status='pending').count()
+    except Exception:
+        return 0
+
+
+def _mark_sync_task_failure(task, exc, stats):
+    attempts = task.attempts + 1
+    error = _error_summary(exc)
+    if attempts >= NEO4J_SYNC_MAX_ATTEMPTS:
+        status = 'abandoned'
+    else:
+        status = 'pending'
+
+    # 条件更新：若补偿期间该记录已被新的意图覆盖，保留新意图，不把旧结果写回
+    changed = Neo4jFollowSyncTask.objects.filter(
+        pk=task.pk, action=task.action, updated_at=task.updated_at,
+    ).update(
+        attempts=attempts,
+        last_error=error,
+        status=status,
+        updated_at=timezone.now(),
+    )
+    if not changed:
+        logger.info(
+            '补偿任务已被新意图覆盖，跳过本次失败记账: %s -> %s',
+            task.follower_username, task.following_username,
+        )
+        return
+
+    if status == 'abandoned':
+        stats['abandoned'] += 1
+        logger.error(
+            'Neo4j 补偿放弃（已达上限 %d 次）: %s %s -> %s，最后错误: %s',
+            NEO4J_SYNC_MAX_ATTEMPTS, task.action,
+            task.follower_username, task.following_username, error,
+        )
+    else:
+        stats['failed'] += 1
+        logger.warning(
+            'Neo4j 补偿失败（第 %d/%d 次）: %s %s -> %s，错误: %s',
+            attempts, NEO4J_SYNC_MAX_ATTEMPTS, task.action,
+            task.follower_username, task.following_username, error,
+        )
+
+
+def flush_pending_neo4j_sync_tasks(limit=NEO4J_SYNC_FLUSH_LIMIT):
+    """把积压的关注/取关意图补写进 Neo4j。
+
+    幂等：follow 走 MERGE、unfollow 走 DELETE，重复补偿不会产生重复边；
+    每对用户只保留最新意图，因此关注/取关交错时不会补回已取消的关系。
+    """
+    tasks = list(
+        Neo4jFollowSyncTask.objects.filter(status='pending').order_by('updated_at')[:limit]
+    )
+    stats = {'picked': len(tasks), 'succeeded': 0, 'failed': 0, 'abandoned': 0}
+    if not tasks:
+        return stats
+
+    from User.models import User
+
+    for task in tasks:
+        follower = User.objects.filter(username=task.follower_username).first()
+        following = User.objects.filter(username=task.following_username).first()
+        if not follower or not following:
+            _mark_sync_task_failure(task, RuntimeError('用户不存在，跳过补偿'), stats)
+            continue
+        try:
+            _sync_follow_to_neo4j(follower, following, created=(task.action == 'follow'))
+        except Exception as exc:
+            _mark_sync_task_failure(task, exc, stats)
+        else:
+            # 条件删除：补偿期间若写入了更新的意图，则保留它留给下一轮，
+            # 避免把「刚取关」的最新意图误删、或补回已取消的关注。
+            deleted, _ = Neo4jFollowSyncTask.objects.filter(
+                pk=task.pk, action=task.action, updated_at=task.updated_at,
+            ).delete()
+            if deleted:
+                stats['succeeded'] += 1
+                logger.info(
+                    'Neo4j 补偿成功: %s %s -> %s',
+                    task.action, task.follower_username, task.following_username,
+                )
+            else:
+                logger.info(
+                    'Neo4j 补偿期间意图已更新，保留最新意图待下一轮: %s -> %s',
+                    task.follower_username, task.following_username,
+                )
+
+    logger.info(
+        'Neo4j 补偿队列 flush 完成: 本次 %d 条，成功 %d，失败 %d，放弃 %d，剩余待补偿 %d',
+        stats['picked'], stats['succeeded'], stats['failed'], stats['abandoned'],
+        pending_neo4j_sync_count(),
+    )
+    return stats
+
+
 def toggle_follow(follower, following):
-    """切换关注状态（同步到 Neo4j 图数据库）
+    """切换关注状态（同步到 Neo4j，失败时进入补偿队列）
 
     Returns:
         dict: {'following': bool, 'error': str | None}
@@ -196,25 +377,26 @@ def toggle_follow(follower, following):
     follow, created = Follow.objects.get_or_create(follower=follower, following=following)
     if not created:
         follow.delete()
-        # 同步删除 Neo4j 关系
-        try:
-            from .nosql_services import Neo4jService
-            Neo4jService.sync_follow(follower, following, created=False)
-        except Exception:
-            pass
-        return {'following': False, 'error': None}
 
-    # 同步创建 Neo4j 关系
+    action = 'follow' if created else 'unfollow'
     try:
-        from .nosql_services import Neo4jService
-        Neo4jService.sync_user(follower)
-        Neo4jService.sync_user(following)
-        Neo4jService.sync_follow(follower, following, created=True)
-    except Exception:
-        pass
+        _sync_follow_to_neo4j(follower, following, created=created)
+    except Exception as exc:
+        # Neo4j 不可用不影响 MySQL 里的关注结果，用户操作照常成功
+        _enqueue_neo4j_sync(follower.username, following.username, action, exc)
+        logger.warning(
+            'Neo4j 关注同步失败，已记入补偿队列: %s -> %s（%s）',
+            follower.username, following.username, type(exc).__name__,
+        )
+    else:
+        _discard_neo4j_sync_task(follower.username, following.username)
+        # 这次同步成功说明服务已恢复，顺手补偿此前的积压意图
+        if pending_neo4j_sync_count() > 0:
+            flush_pending_neo4j_sync_tasks()
 
-    _notify(following, follower, 'follow', f'{follower.name} 关注了你')
-    return {'following': True, 'error': None}
+    if created:
+        _notify(following, follower, 'follow', f'{follower.name} 关注了你')
+    return {'following': created, 'error': None}
 
 
 # =============================================================================
@@ -284,14 +466,21 @@ def delete_post_data(post_id):
 # 搜索（MySQL 关键词 + ChromaDB 语义）
 # =============================================================================
 
-def search_posts_hybrid(keyword, category=None, tag=None, limit=20):
-    """混合搜索：ChromaDB 语义搜索 + MySQL 精确过滤"""
+def search_posts_hybrid(keyword, category=None, tag=None, limit=20, status=None):
+    """混合搜索：ChromaDB 语义搜索 + MySQL 精确过滤
+
+    status: 可选 dict，向调用方回传语义检索是否实际参与
+    （status['semantic'] = True/False），用于前端在语义服务
+    不可用时展示降级文案，避免宣称与事实不符。
+    """
     results = []
+    semantic_ok = False
 
     # 1. ChromaDB 语义搜索
     try:
         from .nosql_services import ChromaService
         chroma_results = ChromaService.search_posts(keyword, n_results=limit)
+        semantic_ok = True
         if chroma_results and chroma_results['ids'][0]:
             for doc_id, meta, dist in zip(
                 chroma_results['ids'][0],
@@ -305,6 +494,9 @@ def search_posts_hybrid(keyword, category=None, tag=None, limit=20):
                 })
     except Exception as e:
         logger.debug(f'ChromaDB 语义搜索失败: {e}')
+
+    if status is not None:
+        status['semantic'] = semantic_ok
 
     # 2. MySQL 精确匹配（作为补充）
     qs = Post.objects.filter(status='published')

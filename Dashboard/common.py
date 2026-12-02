@@ -36,11 +36,26 @@ OPENAI_TEMPERATURE = getattr(settings, 'OPENAI_TEMPERATURE', 1.0)
 PAGINATION_PAGE_SIZE = 20
 PAGINATION_ORPHANS = 3
 
-# CSV 导入配置
-CSV_BATCH_SIZE = 100
-CSV_MAX_FILE_SIZE_MB = 10
-CSV_ALLOWED_EXTENSIONS = ['.csv', '.txt']
-CSV_ALLOWED_MIME_TYPES = ['text/csv', 'text/plain', 'application/csv', 'application/vnd.ms-excel']
+# 批量导入配置
+# 说明：多格式（csv/txt/tsv/md/xlsx/xls/json）解析、格式探测、上传校验、
+# 列名别名映射与导入模板统一放在 Dashboard.import_parsers；本文件只保留
+# 与「入库」相关的常量和逐行字段校验。
+CSV_BATCH_SIZE = 100               # 沿用旧名，避免调用方大范围改动
+CSV_MAX_FILE_SIZE_MB = 10         # 与 import_parsers.IMPORT_MAX_FILE_SIZE_MB 保持一致
+CSV_ALLOWED_EXTENSIONS = ['.csv', '.txt', '.tsv', '.md', '.markdown',
+                          '.xlsx', '.xlsm', '.xls', '.json']
+
+# Language 模型各 CharField 的 max_length（用于逐行校验，避免单条超长
+# 在 MySQL 严格模式下让整批 bulk_create 失败、且只报一句笼统错误）。
+IMPORT_FIELD_MAX_LENGTHS = {
+    'language_name': 255,
+    'level_of_endangerment': 21,
+    'legacy_endangerment_level': 30,
+    'speaker_trends': 10,
+    'intergenerational_transmission': 4,
+    'language_family': 255,
+    'country': 255,
+}
 
 # 濒危程度映射、主流语种排除列表等共享常量见 Dashboard.constants
 
@@ -49,6 +64,7 @@ MAX_SEARCH_LENGTH = 100
 
 # Chat AI 配置
 CHAT_HISTORY_LIMIT = 50  # 聊天历史记录保留条数
+CHAT_SIDEBAR_LIMIT = 200  # 侧栏历史条目上限（旧记录 session_id 为空，需与过滤逻辑分开）
 CHAT_RECENT_LIMIT = 10   # 最近对话轮次
 
 # =============================================================================
@@ -147,6 +163,74 @@ def get_chart_data() -> Dict[str, int]:
 
     cache.set(CHART_DATA_CACHE_KEY, chart_data, 300)  # 缓存 5 分钟
     return chart_data
+
+
+def get_overview_stats() -> Dict[str, Any]:
+    """平台概览统计的唯一入口（首页、管理仪表盘共用）。
+
+    口径约定：
+    - total_records：language 表原始记录数，包含重复导入与未命名记录；
+    - distinct_languages：按 language_name 去空白、忽略大小写后的语种数；
+      空名称记录无法判断是否重复，只计入 total_records，不计入语种数；
+    - risk_batches：UNESCO 五级 + 安全 + 复苏 + 未分类，按记录数统计，
+      合计等于 total_records；
+    - endangered：仅 UNESCO 五级（不安全 / 危险 / 濒危 / 垂危 / 灭绝），
+      不含安全、复苏与未分类；
+    - total_speakers：排除主流大语种与空值后，同名语言（忽略大小写）只取
+      一条代表值（该名称下的最大使用者数）再求和，避免重复记录累加；
+      空名称记录无法判断是否同名，按记录各自计数；
+    - families / countries：复用第一层语系、多国拆分逻辑。
+    """
+    from Dashboard.constants import EXCLUDED_MAJOR_LANGUAGES
+
+    from Dashboard.models import Language
+
+    chart_data = get_chart_data()
+    risk_batches = {key: chart_data.get(key, 0) for key in UNESCO_LEVEL_KEYS}
+    risk_batches['safe'] = chart_data.get('legacy_safe', 0)
+    risk_batches['awakening'] = chart_data.get('legacy_awakening', 0)
+    risk_batches['unknown'] = chart_data.get('unknown', 0)
+
+    total_records = Language.objects.count()
+    endangered = sum(risk_batches[key] for key in UNESCO_LEVEL_KEYS)
+
+    named_qs = Language.objects.exclude(
+        language_name__isnull=True
+    ).exclude(language_name='')
+    names = set()
+    for language_name in named_qs.values_list('language_name', flat=True):
+        cleaned = str(language_name or '').strip()
+        if cleaned:
+            names.add(cleaned.casefold())
+
+    speaker_rows = Language.objects.exclude(
+        language_name__in=EXCLUDED_MAJOR_LANGUAGES
+    ).exclude(
+        number_of_speakers__isnull=True
+    ).values_list('language_id', 'language_name', 'number_of_speakers')
+    speaker_totals = {}
+    for language_id, language_name, speakers in speaker_rows:
+        cleaned = str(language_name or '').strip()
+        # 空名称无法判断是否同名，按记录各自计数，避免误合并
+        key = cleaned.casefold() if cleaned else f'__unnamed__{language_id}'
+        speaker_totals[key] = max(speaker_totals.get(key, 0), speakers)
+
+    total_speakers = sum(speaker_totals.values())
+    speaker_languages = len(speaker_totals)
+
+    return {
+        'total_records': total_records,
+        'distinct_languages': len(names),
+        'named': len(names),
+        'endangered': endangered,
+        'risk_batches': risk_batches,
+        'risk_total': sum(risk_batches.values()),
+        'total_speakers': total_speakers,
+        'avg_speakers': int(total_speakers / speaker_languages) if speaker_languages else 0,
+        'speaker_languages': speaker_languages,
+        'families': count_distinct_families(),
+        'countries': count_distinct_countries(),
+    }
 
 
 def invalidate_language_stats_cache() -> None:
@@ -315,52 +399,36 @@ def get_paginated_languages(queryset, page_number: int = 1, per_page: int = PAGI
 
 def validate_csv_file(file_obj) -> Tuple[bool, str]:
     """
-    验证上传的 CSV 文件
+    兼容入口：上传文件校验。
 
-    Args:
-        file_obj: 上传的文件对象
+    多格式校验逻辑（扩展名 + 大小 + MIME 黑名单 + 魔数）已迁移到
+    ``Dashboard.import_parsers``。保留此函数是为了不破坏任何既有调用与测试。
 
     Returns:
         Tuple[bool, str]: (是否有效, 错误信息)
     """
-    if not file_obj:
-        return False, "未选择文件"
-
-    file_size_mb = file_obj.size / (1024 * 1024)
-    if file_size_mb > CSV_MAX_FILE_SIZE_MB:
-        return False, f"文件大小超过限制（最大 {CSV_MAX_FILE_SIZE_MB}MB）"
-
-    filename = file_obj.name.lower()
-    if not any(filename.endswith(ext) for ext in CSV_ALLOWED_EXTENSIONS):
-        return False, f"不支持的文件格式，仅支持: {', '.join(CSV_ALLOWED_EXTENSIONS)}"
-
-    file_mime_type = getattr(file_obj, 'content_type', '')
-    if file_mime_type:
-        allowed_mime_patterns = ['csv', 'text/', 'excel', 'spreadsheet']
-        is_allowed = any(pattern in file_mime_type.lower() for pattern in allowed_mime_patterns)
-        if not is_allowed:
-            return False, f"文件类型不合法（MIME: {file_mime_type}）"
-
+    from Dashboard.import_parsers import (
+        detect_format, validate_upload_file, ImportFormatError,
+    )
+    fmt, error_msg = detect_format(file_obj)
+    if not fmt:
+        return False, error_msg
     try:
-        file_obj.seek(0)
-        first_bytes = file_obj.read(3)
-        file_obj.seek(0)
-        if first_bytes:
-            if first_bytes.startswith(b'\x89PNG') or first_bytes.startswith(b'\xff\xd8\xff'):
-                return False, "文件内容不是有效的 CSV 格式"
-    except Exception:
-        pass
-
-    return True, ""
+        return validate_upload_file(file_obj, fmt)
+    except ImportFormatError as exc:
+        return False, str(exc)
 
 
 def parse_csv_row(row: List[str], line_number: int) -> Tuple[bool, Optional[Dict], str]:
     """
-    解析单行 CSV 数据
+    解析单行导入数据（位置 8 列），并做逐字段校验。
+
+    多格式适配器会先把各种格式归一化成这里的 8 列，再调用本函数，
+    因此签名与列顺序保持不变，原有去重 / 批量写入逻辑无需改动。
 
     Args:
-        row: CSV 行数据列表
-        line_number: 行号
+        row: 8 列字符串数据
+        line_number: 行号（用于错误信息定位）
 
     Returns:
         Tuple[bool, Optional[Dict], str]: (是否成功, 解析后的数据字典, 错误信息)
@@ -368,7 +436,7 @@ def parse_csv_row(row: List[str], line_number: int) -> Tuple[bool, Optional[Dict
     if len(row) < 8:
         return False, None, f"第 {line_number} 行: 列数不足（需要 8 列，实际 {len(row)} 列）"
 
-    cleaned_row = [cell.strip() for cell in row]
+    cleaned_row = [str(cell if cell is not None else '').strip() for cell in row[:8]]
 
     if not cleaned_row[0]:
         return False, None, f"第 {line_number} 行: 语言名称不能为空"
@@ -396,6 +464,16 @@ def parse_csv_row(row: List[str], line_number: int) -> Tuple[bool, Optional[Dict
         'country': cleaned_row[6] or '',
         'additional_notes': cleaned_row[7] or ''
     }
+
+    # 逐字段长度校验：CharField 超长会让 MySQL 严格模式下整批 bulk_create
+    # 失败，这里提前把坏行单独标为失败，不影响同批其它行。
+    for field_name, max_length in IMPORT_FIELD_MAX_LENGTHS.items():
+        value = str(data.get(field_name) or '')
+        if len(value) > max_length:
+            return False, None, (
+                f"第 {line_number} 行: {field_name} 超长"
+                f"（{len(value)} 字符，最多 {max_length} 字符）"
+            )
 
     return True, data, ""
 

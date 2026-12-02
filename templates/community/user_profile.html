@@ -70,6 +70,12 @@
                 </li>
                 {% if is_own_profile %}
                 <li class="nav-item">
+                    <a class="nav-link" data-bs-toggle="tab" href="#drafts">
+                        <i class="bi bi-hourglass-split me-1"></i>草稿/审核中
+                        {% if draft_posts %}<span class="badge bg-secondary ms-1">{{ draft_posts|length }}</span>{% endif %}
+                    </a>
+                </li>
+                <li class="nav-item">
                     <a class="nav-link" data-bs-toggle="tab" href="#collects">
                         <i class="bi bi-bookmark me-1"></i>我的收藏
                     </a>
@@ -89,7 +95,7 @@
                     <div class="card mb-3">
                         <div class="card-body">
                             <h5><a href="{% url 'Community:post_detail' post_id=post.id %}">{{ post.title }}</a></h5>
-                            <p class="text-muted mb-2">{{ post.content|truncatewords:30 }}</p>
+                            <p class="post-preview text-muted mb-2">{{ post.content|truncatechars:160 }}</p>
                             <small class="text-muted">
                                 <i class="bi bi-clock me-1"></i>{{ post.created_at|date:"Y-m-d" }}
                                 <i class="bi bi-eye ms-2 me-1"></i>{{ post.view_count }}
@@ -109,7 +115,7 @@
                     {% for reply in replies %}
                     <div class="card mb-3">
                         <div class="card-body">
-                            <p class="mb-2">{{ reply.content|truncatewords:50 }}</p>
+                            <p class="post-preview mb-2">{{ reply.content|truncatechars:200 }}</p>
                             <small class="text-muted">
                                 回复了 <a href="{% url 'Community:post_detail' post_id=reply.post.id %}">{{ reply.post.title }}</a>
                                 · {{ reply.created_at|date:"Y-m-d" }}
@@ -123,6 +129,35 @@
                 </div>
 
                 {% if is_own_profile %}
+                <div class="tab-pane fade" id="drafts">
+                    {% if draft_posts %}
+                    {% for post in draft_posts %}
+                    <div class="card mb-3">
+                        <div class="card-body">
+                            <div class="d-flex justify-content-between align-items-start">
+                                <h5 class="mb-1">{{ post.title }}</h5>
+                                {% if post.moderation_queue == 'pending' %}
+                                <span class="badge bg-warning text-dark">审核中</span>
+                                {% elif post.moderation_queue == 'rejected' %}
+                                <span class="badge bg-danger">已拒绝</span>
+                                {% elif post.status == 'hidden' %}
+                                <span class="badge bg-secondary">已隐藏</span>
+                                {% else %}
+                                <span class="badge bg-secondary">草稿</span>
+                                {% endif %}
+                            </div>
+                            <p class="post-preview text-muted mb-2">{{ post.content|truncatechars:160 }}</p>
+                            <small class="text-muted">
+                                <i class="bi bi-clock me-1"></i>{{ post.created_at|date:"Y-m-d H:i" }}
+                            </small>
+                        </div>
+                    </div>
+                    {% endfor %}
+                    {% else %}
+                    <div class="alert alert-info">暂无草稿或审核中的帖子</div>
+                    {% endif %}
+                </div>
+
                 <div class="tab-pane fade" id="collects">
                     {% if collects %}
                     {% for collect in collects %}
@@ -148,7 +183,7 @@
                             <tr>
                                 <td>
                                     <a href="{% url 'Community:post_detail' post_id=item.post.id %}" class="fw-semibold">{{ item.post.title|truncatechars:40 }}</a>
-                                    <br><small class="text-muted">{{ item.post.author.name }} · {{ item.post.content|truncatewords:15 }}</small>
+                                    <br><small class="text-muted">{{ item.post.author.name }} · {{ item.post.content|truncatechars:80 }}</small>
                                 </td>
                                 <td class="text-end text-nowrap align-middle">
                                     <small class="text-muted"><i class="bi bi-clock me-1"></i>{{ item.viewed_at|date:"m-d H:i" }}</small>

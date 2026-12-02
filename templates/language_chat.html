@@ -684,6 +684,57 @@
         transform: translateY(-1px);
     }
 
+    /* 录音态：红色渐变 + 扩散光环，与普通状态明显区分 */
+    .chat-voice-btn.is-recording {
+        background: linear-gradient(135deg, #ef4444 0%, #dc2626 100%);
+        border-color: #dc2626;
+        color: #ffffff;
+        animation: chat-voice-pulse 1.5s ease-out infinite;
+    }
+
+    .chat-voice-btn.is-recording:hover {
+        background: linear-gradient(135deg, #ef4444 0%, #dc2626 100%);
+        border-color: #dc2626;
+        color: #ffffff;
+        transform: none;
+    }
+
+    @keyframes chat-voice-pulse {
+        0% { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.45); }
+        70% { box-shadow: 0 0 0 8px rgba(239, 68, 68, 0); }
+        100% { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0); }
+    }
+
+    .chat-voice-timer {
+        display: none;
+        align-items: center;
+        gap: 0.375rem;
+        padding: 0.25rem 0.625rem;
+        border-radius: var(--radius-full);
+        background: rgba(239, 68, 68, 0.08);
+        border: 1px solid rgba(239, 68, 68, 0.22);
+        color: #dc2626;
+        font-size: 0.75rem;
+        font-weight: 600;
+        font-variant-numeric: tabular-nums;
+    }
+
+    .chat-voice-timer.is-active {
+        display: inline-flex;
+    }
+
+    .chat-voice-timer-dot {
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        background: #dc2626;
+        animation: chat-voice-blink 1s steps(2, start) infinite;
+    }
+
+    @keyframes chat-voice-blink {
+        50% { opacity: 0; }
+    }
+
     .chat-send-btn {
         height: 44px;
         padding: 0 var(--space-6);
@@ -993,13 +1044,15 @@
                 <div class="empty-subtext">开始您的第一次对话吧</div>
             </div>
             {% else %}
-            {% for time, question, answer in chat_history %}
+            {% for item in chat_history %}
             <div class="chat-session-item"
-                 data-before="{{ time|date:'Y-m-d H:i:s' }}"
+                 data-before="{{ item.timestamp|date:'Y-m-d H:i:s' }}"
+                 data-chat-id="{{ item.chat_id }}"
+                 data-session-id="{{ item.session_id|default:'' }}"
                  onclick="switchSession(this)">
-                <div class="session-title">{{ question|truncatechars:20 }}</div>
-                <div class="session-preview">{{ answer|striptags|truncatechars:30 }}</div>
-                <div class="session-time">{{ time|date:'m-d H:i' }}</div>
+                <div class="session-title">{{ item.question|truncatechars:20 }}</div>
+                <div class="session-preview">{{ item.answer|striptags|truncatechars:30 }}</div>
+                <div class="session-time">{{ item.timestamp|date:'m-d H:i' }}{% if not item.session_id %} · 未归属{% endif %}</div>
             </div>
             {% endfor %}
 {% endif %}
@@ -1050,7 +1103,7 @@
                 </div>
                 <div class="chat-msg-avatar"><i class="bi bi-person-fill"></i></div>
             </div>
-            <div class="chat-msg chat-msg-ai" data-msg-type="ai">
+            <div class="chat-msg chat-msg-ai" data-msg-type="ai" data-chat-id="{{ last_chat_id|default:'' }}">
                 <div class="chat-msg-avatar"><i class="bi bi-robot"></i></div>
                 <div class="chat-msg-content">
                     <div class="chat-msg-bubble">{{ result|safe }}</div>
@@ -1098,11 +1151,15 @@
                     </span>
                 </div>
                 <div class="chat-input-panel-actions">
-                    <div class="chat-input-panel-tips">
+                    <div class="chat-input-panel-tips" id="voiceHint" style="display:none;">
                         <i class="bi bi-lightning"></i> 支持语音输入
                     </div>
-                    <div style="display:flex; gap:0.5rem;">
-                        <button type="button" class="chat-voice-btn" title="语音输入">
+                    <span class="chat-voice-timer" id="voiceTimer">
+                        <span class="chat-voice-timer-dot"></span>
+                        <span id="voiceTimerText">00:00</span>
+                    </span>
+                    <div style="display:flex; gap:0.5rem; align-items:center;">
+                        <button type="button" class="chat-voice-btn" id="voiceBtn" title="语音输入" aria-label="语音输入" style="display:none;">
                             <i class="bi bi-mic"></i>
                         </button>
                         <button type="button" class="chat-send-btn" id="sendBtn" disabled title="发送" onclick="sendMessage()">
@@ -1118,6 +1175,77 @@
 
 <script>
 var csrfToken = document.querySelector('[name=csrfmiddlewaretoken]').value;
+
+/* ============================================================
+   会话标识：每段新对话一个 session_id
+   - 前端生成，存 localStorage（跨刷新），由后端 session 兜底记录
+   - POST /历史请求都会带上它；切换侧栏会话时用对应 id 查上下文
+   ============================================================ */
+var LEGACY_SESSION_ID = '__legacy__';
+var CHAT_SESSION_KEY = 'chat_session_id_' + ('{{ username|default:""|escapejs }}' || 'anonymous');
+var INITIAL_SESSION_ID = '{{ initial_session_id|default:""|escapejs }}';
+
+function generateSessionId() {
+    if (window.crypto && typeof window.crypto.randomUUID === 'function') {
+        return window.crypto.randomUUID().replace(/-/g, '');
+    }
+    return 's' + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+}
+
+function storeSessionId(id) {
+    try { localStorage.setItem(CHAT_SESSION_KEY, id); } catch (e) { /* 无痕模式下忽略 */ }
+}
+
+function persistSessionId(id) {
+    window.currentChatSessionId = id;
+    window.currentChatSessionIsLegacy = (id === LEGACY_SESSION_ID);
+    storeSessionId(id);
+}
+
+function getChatSessionId() {
+    return window.currentChatSessionId || LEGACY_SESSION_ID;
+}
+
+function isLegacySession() {
+    return getChatSessionId() === LEGACY_SESSION_ID;
+}
+
+// 把当前会话写入服务端 Django session，保证刷新后仍指向同一段对话
+function syncSessionToServer(id, endpoint) {
+    var form = new FormData();
+    form.append('session_id', id || '');
+    form.append('csrfmiddlewaretoken', csrfToken);
+    return fetch(endpoint, {
+        method: 'POST',
+        body: form,
+        headers: { 'X-Requested-With': 'XMLHttpRequest' }
+    }).then(function(response) {
+        return response.json().then(function(data) {
+            if (!response.ok || data.status !== 'success') {
+                throw new Error(data.message || ('HTTP ' + response.status));
+            }
+            return data;
+        });
+    });
+}
+
+(function initChatSession() {
+    var serverId = INITIAL_SESSION_ID;
+    if (serverId) {
+        persistSessionId(serverId);
+        return;
+    }
+    try {
+        var stored = localStorage.getItem(CHAT_SESSION_KEY);
+        if (stored) {
+            persistSessionId(stored);
+            return;
+        }
+    } catch (e) { /* ignore */ }
+    var newId = generateSessionId();
+    persistSessionId(newId);
+    syncSessionToServer(newId, '/Dashboard/language_chat/session/new/').catch(function() {});
+})();
 
 function handleKeyDown(e) {
     if (e.keyCode === 13 && !e.shiftKey) {
@@ -1200,6 +1328,7 @@ function sendMessage() {
     var formData = new FormData();
     formData.append('language_text', message);
     formData.append('web_search', document.getElementById('webSearchToggle')?.checked ? '1' : '0');
+    formData.append('session_id', getChatSessionId());
     formData.append('csrfmiddlewaretoken', csrfToken);
 
     fetch(window.location.pathname, {
@@ -1215,6 +1344,8 @@ function sendMessage() {
         if (data.status === 'success') {
             var aiMsg = document.createElement('div');
             aiMsg.className = 'chat-msg chat-msg-ai';
+            aiMsg.setAttribute('data-msg-type', 'ai');
+            aiMsg.setAttribute('data-chat-id', data.chat_id || '');
             aiMsg.innerHTML = `
                 <div class="chat-msg-avatar"><i class="bi bi-robot"></i></div>
                 <div class="chat-msg-content">
@@ -1333,10 +1464,88 @@ function copyMessage(btn) {
 
 function deleteMessage(btn) {
     var msg = btn.closest('.chat-msg');
-    msg.style.opacity = '0';
-    msg.style.transform = 'translateX(20px)';
-    msg.style.transition = 'all 0.3s';
-    setTimeout(function() { msg.remove(); }, 300);
+    if (!msg) return;
+    var chatId = (msg.getAttribute('data-chat-id') || '').trim();
+
+    if (!chatId) {
+        // 离线兜底回答没有写入历史，后端无记录可删，只从当前页面移除
+        removeMessagePair(msg);
+        showChatNotice('该回答未写入历史（离线兜底），已从当前页面移除');
+        return;
+    }
+
+    if (!confirm('确定删除这条问答吗？删除后无法恢复。')) {
+        return;
+    }
+
+    var form = new FormData();
+    form.append('chat_id', chatId);
+    form.append('csrfmiddlewaretoken', csrfToken);
+
+    fetch('/Dashboard/language_chat/message/delete/', {
+        method: 'POST',
+        body: form,
+        headers: { 'X-Requested-With': 'XMLHttpRequest' }
+    })
+    .then(function(response) {
+        return response.json().then(function(data) {
+            if (!response.ok || data.status !== 'success') {
+                throw new Error(data.message || ('HTTP ' + response.status));
+            }
+            return data;
+        });
+    })
+    .then(function() {
+        removeMessagePair(msg);
+        removeSidebarEntry(chatId);
+        showChatNotice('已删除这条问答');
+    })
+    .catch(function(err) {
+        showChatNotice('删除失败：' + (err.message || '网络异常，请稍后重试'));
+    });
+}
+
+// 删除问答对：AI 气泡与其上一条用户消息一起移除
+function removeMessagePair(aiMsg) {
+    var prev = aiMsg.previousElementSibling;
+    var userMsg = (prev && prev.classList.contains('chat-msg-user')) ? prev : null;
+    [aiMsg, userMsg].forEach(function(el) {
+        if (!el) return;
+        el.style.opacity = '0';
+        el.style.transform = 'translateX(20px)';
+        el.style.transition = 'all 0.3s';
+    });
+    setTimeout(function() {
+        aiMsg.remove();
+        if (userMsg) userMsg.remove();
+        updateSidebarEmptyState();
+    }, 300);
+}
+
+function removeSidebarEntry(chatId) {
+    var el = document.querySelector('.chat-session-item[data-chat-id="' + chatId + '"]');
+    if (el) el.remove();
+    updateSidebarEmptyState();
+}
+
+function removeSidebarSession(sessionId) {
+    document.querySelectorAll('.chat-session-item').forEach(function(el) {
+        if ((el.getAttribute('data-session-id') || '') === sessionId) el.remove();
+    });
+    updateSidebarEmptyState();
+}
+
+function updateSidebarEmptyState() {
+    var list = document.getElementById('sessionList');
+    if (!list) return;
+    if (list.querySelector('.chat-session-item')) return;
+    if (list.querySelector('.chat-empty-sidebar')) return;
+    list.innerHTML = `
+        <div class="chat-empty-sidebar">
+            <i class="bi bi-chat-square-text"></i>
+            <div class="empty-text">暂无历史记录</div>
+            <div class="empty-subtext">开始您的第一次对话吧</div>
+        </div>`;
 }
 
 function switchSession(item) {
@@ -1346,21 +1555,28 @@ function switchSession(item) {
     item.classList.add('active');
 
     var title = item.querySelector('.session-title').textContent;
-    document.getElementById('currentSessionTitle').textContent = title;
-
     var beforeTime = item.getAttribute('data-before');
+    var rawSessionId = (item.getAttribute('data-session-id') || '').trim();
+    // 旧记录（session_id 为 NULL）统一按“未归属会话”查询
+    var targetSessionId = rawSessionId || LEGACY_SESSION_ID;
+    var previousSessionId = getChatSessionId();
     var messages = document.getElementById('messageHistory');
+    var historyUrl = '/Dashboard/language_chat/history/?before=' + encodeURIComponent(beforeTime)
+        + '&session_id=' + encodeURIComponent(targetSessionId);
 
-    fetch('/Dashboard/language_chat/history/?before=' + encodeURIComponent(beforeTime), {
-        headers: { 'X-Requested-With': 'XMLHttpRequest' }
-    })
-    .then(function(response) {
-        if (!response.ok) {
-            throw new Error('HTTP ' + response.status);
-        }
-        return response.json();
-    })
-    .then(function(data) {
+    // 先让服务端记住要切换到的会话，再按该会话的 session_id 取上下文
+    Promise.all([
+        syncSessionToServer(targetSessionId, '/Dashboard/language_chat/session/select/'),
+        fetch(historyUrl, { headers: { 'X-Requested-With': 'XMLHttpRequest' } })
+            .then(function(response) {
+                if (!response.ok) {
+                    throw new Error('HTTP ' + response.status);
+                }
+                return response.json();
+            })
+    ])
+    .then(function(results) {
+        var data = results[1];
         var items = (data && data.status === 'success' && Array.isArray(data.messages)) ? data.messages : [];
         var hasContent = items.some(function(msg) {
             return (msg.question || '').trim() || (msg.answer || '').trim();
@@ -1368,37 +1584,44 @@ function switchSession(item) {
         if (!hasContent) {
             throw new Error('empty history');
         }
+
+        // 服务端确认切换成功后再落前端状态
+        persistSessionId(targetSessionId);
+        document.getElementById('currentSessionTitle').textContent = title;
+
         var html = '';
-            items.forEach(function(msg) {
-                html += `
-                <div class="chat-msg chat-msg-user" data-msg-type="user">
-                    <div class="chat-msg-content">
-                        <div class="chat-msg-bubble">${escapeHtml(msg.question)}</div>
-                        <div class="chat-msg-meta">${escapeHtml(document.querySelector('.user-info span')?.textContent || '用户')} · ${formatTime(msg.time)}</div>
-                    </div>
-                    <div class="chat-msg-avatar"><i class="bi bi-person-fill"></i></div>
+        items.forEach(function(msg) {
+            html += `
+            <div class="chat-msg chat-msg-user" data-msg-type="user">
+                <div class="chat-msg-content">
+                    <div class="chat-msg-bubble">${escapeHtml(msg.question)}</div>
+                    <div class="chat-msg-meta">${escapeHtml(document.querySelector('.user-info span')?.textContent || '用户')} · ${formatTime(msg.time)}</div>
                 </div>
-                <div class="chat-msg chat-msg-ai" data-msg-type="ai">
-                    <div class="chat-msg-avatar"><i class="bi bi-robot"></i></div>
-                    <div class="chat-msg-content">
-                        <div class="chat-msg-bubble">${msg.answer}</div>
-                        <div class="chat-msg-actions">
-                            <button class="chat-msg-action-btn" title="复制" onclick="copyMessage(this)">
-                                <i class="bi bi-clipboard"></i>
-                            </button>
-                            <button class="chat-msg-action-btn" title="删除" onclick="deleteMessage(this)">
-                                <i class="bi bi-trash3"></i>
-                            </button>
-                        </div>
-                        <div class="chat-msg-meta">助手 · ${formatTime(msg.time)}</div>
+                <div class="chat-msg-avatar"><i class="bi bi-person-fill"></i></div>
+            </div>
+            <div class="chat-msg chat-msg-ai" data-msg-type="ai" data-chat-id="${msg.chat_id || ''}">
+                <div class="chat-msg-avatar"><i class="bi bi-robot"></i></div>
+                <div class="chat-msg-content">
+                    <div class="chat-msg-bubble">${msg.answer}</div>
+                    <div class="chat-msg-actions">
+                        <button class="chat-msg-action-btn" title="复制" onclick="copyMessage(this)">
+                            <i class="bi bi-clipboard"></i>
+                        </button>
+                        <button class="chat-msg-action-btn" title="删除" onclick="deleteMessage(this)">
+                            <i class="bi bi-trash3"></i>
+                        </button>
                     </div>
-                </div>`;
-            });
-            messages.innerHTML = html;
-            scrollToBottom();
+                    <div class="chat-msg-meta">助手 · ${formatTime(msg.time)}</div>
+                </div>
+            </div>`;
+        });
+        messages.innerHTML = html;
+        scrollToBottom();
     })
     .catch(function(err) {
         console.error('加载历史记录失败:', err);
+        persistSessionId(previousSessionId);
+        syncSessionToServer(previousSessionId, '/Dashboard/language_chat/session/select/').catch(function() {});
         cancelSessionSelection();
         showChatNotice('该对话不存在或加载失败，已取消选择');
     });
@@ -1435,7 +1658,8 @@ function showChatNotice(text) {
     setTimeout(function() { notice.remove(); }, 4000);
 }
 
-function newSession() {
+// 重置会话界面到欢迎页（只影响界面，不删除任何历史）
+function resetChatUI() {
     cancelSessionSelection();
     var textarea = document.getElementById('chatTextarea');
     textarea.value = '';
@@ -1459,10 +1683,60 @@ function newSession() {
     scrollToBottom();
 }
 
-function clearCurrentChat() {
-    if (confirm('确定要清空当前对话吗？')) {
-        newSession();
+function newSession() {
+    if (!confirm('开始新对话？当前对话记录会保留在左侧历史中。')) {
+        return;
     }
+    var newId = generateSessionId();
+    syncSessionToServer(newId, '/Dashboard/language_chat/session/new/')
+    .then(function(data) {
+        persistSessionId(data.session_id || newId);
+        resetChatUI();
+        showChatNotice('已开始新对话，不会继承上一会话的上下文');
+    })
+    .catch(function(err) {
+        showChatNotice('新建会话失败：' + (err.message || '网络异常，请稍后重试'));
+    });
+}
+
+function clearCurrentChat() {
+    if (isLegacySession()) {
+        showChatNotice('旧历史属于“未归属会话”，不能整段清空，请逐条删除');
+        return;
+    }
+    if (!confirm('确定清空当前会话？该会话的全部问答将从服务器删除，无法恢复。')) {
+        return;
+    }
+
+    var oldSessionId = getChatSessionId();
+    var newId = generateSessionId();
+    var form = new FormData();
+    form.append('session_id', oldSessionId);
+    form.append('new_session_id', newId);
+    form.append('csrfmiddlewaretoken', csrfToken);
+
+    fetch('/Dashboard/language_chat/session/clear/', {
+        method: 'POST',
+        body: form,
+        headers: { 'X-Requested-With': 'XMLHttpRequest' }
+    })
+    .then(function(response) {
+        return response.json().then(function(data) {
+            if (!response.ok || data.status !== 'success') {
+                throw new Error(data.message || ('HTTP ' + response.status));
+            }
+            return data;
+        });
+    })
+    .then(function(data) {
+        persistSessionId(data.session_id || newId);
+        removeSidebarSession(oldSessionId);
+        resetChatUI();
+        showChatNotice('已清空当前会话，删除 ' + (data.deleted_count || 0) + ' 条记录');
+    })
+    .catch(function(err) {
+        showChatNotice('清空失败：' + (err.message || '网络异常，请稍后重试'));
+    });
 }
 
 function toggleMobileSidebar() {
@@ -1481,9 +1755,328 @@ function scrollToBottom() {
     }
 }
 
+/* ============================================================
+   语音输入：仅使用浏览器原生 Web Speech API
+   （window.SpeechRecognition / window.webkitSpeechRecognition）
+   不请求后端、不引入第三方依赖
+   ============================================================ */
+var voiceInput = {
+    ctor: window.SpeechRecognition || window.webkitSpeechRecognition || null,
+    recognition: null,
+    recording: false,
+    finished: true,
+    timedOut: false,
+    aborted: false,
+    lastStartAt: 0,
+    baseText: '',
+    finalText: '',
+    interimText: '',
+    timerId: null,
+    endTimer: null,
+    elapsed: 0,
+    maxSeconds: 60,
+    pendingError: ''
+};
+
+function initVoiceInput() {
+    var btn = document.getElementById('voiceBtn');
+    var hint = document.getElementById('voiceHint');
+
+    // 不支持该 API 时直接移除按钮和相关文案，避免留下死按钮
+    if (!voiceInput.ctor) {
+        if (btn) btn.remove();
+        if (hint) hint.remove();
+        return;
+    }
+
+    if (btn) {
+        btn.style.display = 'flex';
+        btn.addEventListener('click', toggleVoiceInput);
+    }
+    if (hint) hint.style.display = 'flex';
+}
+
+function toggleVoiceInput() {
+    if (voiceInput.recording) {
+        stopVoiceInput('manual');
+    } else {
+        startVoiceInput();
+    }
+}
+
+function startVoiceInput() {
+    var textarea = document.getElementById('chatTextarea');
+
+    voiceInput.recording = true;
+    voiceInput.finished = false;
+    voiceInput.timedOut = false;
+    voiceInput.aborted = false;
+    voiceInput.pendingError = '';
+    voiceInput.finalText = '';
+    voiceInput.interimText = '';
+    voiceInput.elapsed = 0;
+    // 记录开始前的已有内容，保证识别结果只追加、不覆盖
+    voiceInput.baseText = textarea ? textarea.value : '';
+    stopVoiceTimer();
+    enterVoiceRecordingUI();
+
+    try {
+        voiceInput.lastStartAt = Date.now();
+        getVoiceRecognition().start();
+    } catch (err) {
+        // 例如上一次会话尚未完全结束（InvalidStateError）
+        finishVoiceSession('语音输入启动失败，请稍后重试');
+    }
+}
+
+function stopVoiceInput(reason) {
+    if (!voiceInput.recording) return;
+
+    voiceInput.recording = false;
+    voiceInput.timedOut = (reason === 'timeout');
+    stopVoiceTimer();
+
+    try {
+        if (voiceInput.recognition) voiceInput.recognition.stop();
+    } catch (err) {
+        finishVoiceSession();
+        return;
+    }
+
+    // 兜底：部分浏览器结束识别后不触发 onend，避免界面卡在录音态
+    clearVoiceEndTimer();
+    voiceInput.endTimer = setTimeout(function() {
+        finishVoiceSession();
+    }, 1200);
+}
+
+function getVoiceRecognition() {
+    if (voiceInput.recognition) return voiceInput.recognition;
+
+    var rec = new voiceInput.ctor();
+    rec.lang = 'zh-CN';
+    rec.continuous = true;
+    rec.interimResults = true;
+    rec.maxAlternatives = 1;
+    rec.onstart = handleVoiceStart;
+    rec.onresult = handleVoiceResult;
+    rec.onerror = handleVoiceError;
+    rec.onend = handleVoiceEnd;
+    voiceInput.recognition = rec;
+    return rec;
+}
+
+function handleVoiceStart() {
+    if (!voiceInput.recording) {
+        // 权限弹窗期间用户已再次点击取消
+        try {
+            voiceInput.recognition.stop();
+        } catch (err) {
+            finishVoiceSession();
+        }
+        return;
+    }
+    startVoiceTimer();
+}
+
+function handleVoiceResult(event) {
+    if (voiceInput.finished) return;
+
+    var interim = '';
+    for (var i = event.resultIndex; i < event.results.length; i++) {
+        var result = event.results[i];
+        var transcript = (result[0] && result[0].transcript) ? result[0].transcript : '';
+        if (result.isFinal) {
+            // 最终结果进入累积区，后续临时结果会被它替换，避免重复段落
+            voiceInput.finalText += transcript;
+        } else {
+            interim += transcript;
+        }
+    }
+    voiceInput.interimText = interim;
+    applyVoiceText();
+}
+
+function handleVoiceError(event) {
+    var code = (event && event.error) || '';
+
+    voiceInput.pendingError = '';
+    if (code === 'aborted') {
+        voiceInput.aborted = true;
+    } else {
+        voiceInput.pendingError = code;
+    }
+    voiceInput.recording = false;
+    stopVoiceTimer();
+
+    // onerror 后大多数浏览器会紧跟 onend；个别情况不触发，这里兜底收尾
+    clearVoiceEndTimer();
+    voiceInput.endTimer = setTimeout(function() {
+        finishVoiceSession();
+    }, 300);
+}
+
+function handleVoiceEnd() {
+    clearVoiceEndTimer();
+
+    // 浏览器可能在静音后自动结束识别；若用户仍在录音则续录（60 秒计时不重来）
+    if (!voiceInput.finished && voiceInput.recording && Date.now() - voiceInput.lastStartAt > 200) {
+        try {
+            voiceInput.lastStartAt = Date.now();
+            voiceInput.recognition.start();
+            return;
+        } catch (err) {
+            voiceInput.recording = false;
+        }
+    }
+
+    if (voiceInput.finished) return;
+    finishVoiceSession();
+}
+
+function finishVoiceSession(fallbackNotice) {
+    if (voiceInput.finished) return;
+    voiceInput.finished = true;
+    voiceInput.recording = false;
+
+    stopVoiceTimer();
+    clearVoiceEndTimer();
+    enterVoiceIdleUI();
+    commitVoiceText();
+
+    var hasText = voiceInput.finalText.trim().length > 0;
+
+    if (fallbackNotice) {
+        showChatNotice(fallbackNotice);
+    } else if (voiceInput.pendingError) {
+        var notice = describeVoiceError(voiceInput.pendingError);
+        // 有已识别内容时，no-speech 只是后续静音，不必提示“没有识别到内容”
+        if (notice && !(voiceInput.pendingError === 'no-speech' && hasText)) {
+            showChatNotice(notice);
+        }
+    } else if (voiceInput.timedOut) {
+        showChatNotice('录音已达 60 秒上限，已自动停止');
+    } else if (!hasText && !voiceInput.aborted) {
+        // 空会话（含浏览器静默结束）也要给出可读反馈
+        showChatNotice('没有识别到内容，请靠近麦克风后重试');
+    }
+}
+
+function describeVoiceError(code) {
+    if (code === 'not-allowed' || code === 'service-not-allowed') {
+        return '麦克风权限未开启，请在浏览器地址栏允许本站使用麦克风后重试';
+    }
+    if (code === 'audio-capture') {
+        return '未检测到可用的麦克风设备，请检查设备连接后重试';
+    }
+    if (code === 'audio-busy') {
+        return '麦克风正被其他程序占用，请关闭后重试';
+    }
+    if (code === 'network') {
+        return '语音识别网络异常，请检查网络后重试';
+    }
+    if (code === 'no-speech') {
+        return '没有识别到内容，请靠近麦克风后重试';
+    }
+    if (code === 'language-not-supported') {
+        return '当前浏览器不支持中文语音识别';
+    }
+    if (code === 'timeout') {
+        return '语音识别超时，请重试';
+    }
+    return '语音识别失败，请稍后重试';
+}
+
+function applyVoiceText() {
+    var textarea = document.getElementById('chatTextarea');
+    if (!textarea) return;
+    var value = voiceInput.baseText + voiceInput.finalText + voiceInput.interimText;
+    if (textarea.value !== value) {
+        textarea.value = value;
+    }
+    toggleSendBtn();
+}
+
+function commitVoiceText() {
+    // 结束时若还有未转正的临时结果，保留下来，避免用户的话被吞掉
+    if (voiceInput.interimText) {
+        voiceInput.finalText += voiceInput.interimText;
+        voiceInput.interimText = '';
+    }
+    applyVoiceText();
+}
+
+function enterVoiceRecordingUI() {
+    var btn = document.getElementById('voiceBtn');
+    var timer = document.getElementById('voiceTimer');
+    var hint = document.getElementById('voiceHint');
+
+    if (btn) {
+        btn.classList.add('is-recording');
+        btn.title = '点击结束录音';
+        var icon = btn.querySelector('i');
+        if (icon) icon.className = 'bi bi-mic-fill';
+    }
+    if (timer) timer.classList.add('is-active');
+    // 录音时用计时器取代“支持语音输入”提示，避免窄侧栏里操作区拥挤
+    if (hint) hint.style.display = 'none';
+    updateVoiceTimerText();
+}
+
+function enterVoiceIdleUI() {
+    var btn = document.getElementById('voiceBtn');
+    var timer = document.getElementById('voiceTimer');
+    var hint = document.getElementById('voiceHint');
+
+    if (btn) {
+        btn.classList.remove('is-recording');
+        btn.title = '语音输入';
+        var icon = btn.querySelector('i');
+        if (icon) icon.className = 'bi bi-mic';
+    }
+    if (timer) timer.classList.remove('is-active');
+    if (hint) hint.style.display = 'flex';
+}
+
+function startVoiceTimer() {
+    if (voiceInput.timerId) return;
+    updateVoiceTimerText();
+    voiceInput.timerId = setInterval(function() {
+        voiceInput.elapsed += 1;
+        updateVoiceTimerText();
+        if (voiceInput.elapsed >= voiceInput.maxSeconds) {
+            stopVoiceInput('timeout');
+        }
+    }, 1000);
+}
+
+function stopVoiceTimer() {
+    if (voiceInput.timerId) {
+        clearInterval(voiceInput.timerId);
+        voiceInput.timerId = null;
+    }
+}
+
+function clearVoiceEndTimer() {
+    if (voiceInput.endTimer) {
+        clearTimeout(voiceInput.endTimer);
+        voiceInput.endTimer = null;
+    }
+}
+
+function updateVoiceTimerText() {
+    var el = document.getElementById('voiceTimerText');
+    if (!el) return;
+    var total = Math.min(voiceInput.elapsed, voiceInput.maxSeconds);
+    var minutes = Math.floor(total / 60);
+    var seconds = total % 60;
+    el.textContent = (minutes < 10 ? '0' + minutes : minutes) + ':' + (seconds < 10 ? '0' + seconds : seconds);
+}
+
 document.addEventListener('DOMContentLoaded', function() {
     scrollToBottom();
     toggleSendBtn();
+    initVoiceInput();
 });
 </script>
 {% endblock %}

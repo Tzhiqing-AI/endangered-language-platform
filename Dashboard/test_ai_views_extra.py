@@ -291,6 +291,72 @@ def test_offline_chat_and_translation_fallback(db, test_user):
     assert 'ABC 译文' in text
 
 
+def test_text_char_length_matches_browser_count():
+    assert ai_views._text_char_length('') == 0
+    assert ai_views._text_char_length('语' * 5000) == 5000
+    # 辅助平面字符在浏览器里按 2 个 UTF-16 码元计
+    assert ai_views._text_char_length('😀' * 3) == 6
+
+
+def test_translation_view_keeps_source_text_on_success_and_overlong(monkeypatch, auth_client):
+    monkeypatch.setattr(ai_views, 'search_is_available', lambda: False)
+    monkeypatch.setattr(
+        ai_views, 'translate_once',
+        lambda text, glossary_context='': {
+            'translation': '译文示例', 'uncertain': False, 'reason': '',
+        },
+    )
+    url = reverse('Dashboard:language_translation')
+
+    # 成功路径：原文回填 + 译文展示
+    response = auth_client.post(url, {'language_text': '原文成功'})
+    assert response.context['language_text'] == '原文成功'
+    assert response.context['result'] == '译文示例'
+    assert '原文成功' in response.content.decode()
+
+    # 超长路径：报错但原文完整回填
+    overlong = '语' * (ai_views.TEXT_INPUT_MAX_CHARS + 1)
+    response = auth_client.post(url, {'language_text': overlong})
+    assert response.status_code == 200
+    assert response.context['language_text'] == overlong
+    assert overlong in response.content.decode()
+
+
+def test_translation_view_keeps_source_text_on_ai_failure(monkeypatch, auth_client):
+    monkeypatch.setattr(ai_views, 'search_is_available', lambda: False)
+
+    def boom(text, glossary_context=''):
+        raise ai_views.AIUnavailable('network', '网络不可用')
+
+    monkeypatch.setattr(ai_views, 'translate_once', boom)
+    response = auth_client.post(
+        reverse('Dashboard:language_translation'), {'language_text': '失败原文'}
+    )
+    assert response.status_code == 200
+    assert response.context['language_text'] == '失败原文'
+    assert '失败原文' in response.content.decode()
+    assert '离线提示' in response.context['result']
+
+
+def test_translation_form_uses_shared_limit(auth_client):
+    html = auth_client.get(reverse('Dashboard:language_translation')).content.decode()
+    assert f'maxlength="{ai_views.TEXT_INPUT_MAX_CHARS}"' in html
+    assert f'var CHAR_LIMIT = {ai_views.TEXT_INPUT_MAX_CHARS};' in html
+
+
+def test_visualization_view_echoes_analysis_input(auth_client):
+    url = reverse('Dashboard:language_visualization')
+    page = auth_client.get(url)
+    assert page.status_code == 200
+    assert page.context['language_text'] == ''
+
+    overlong = '分' * (ai_views.TEXT_INPUT_MAX_CHARS + 1)
+    response = auth_client.post(url, {'language_text': overlong})
+    assert response.status_code == 200
+    assert response.context['language_text'] == overlong
+    assert overlong in response.content.decode()
+
+
 def test_chat_context_and_history_building(db, test_user):
     ChatHistory.objects.create(username=test_user, question='问1', answer='答1')
     ChatHistory.objects.create(username=test_user, question='', answer='空问题')
@@ -306,20 +372,203 @@ def test_chat_context_and_history_building(db, test_user):
     assert empty[0] == [] and empty[3] is None
     assert ai_views.get_user_chat_context('')[0] == []
 
+    ChatHistory.objects.create(
+        username=test_user, question='会话A', answer='答A', session_id='session-a'
+    )
+    ChatHistory.objects.create(
+        username=test_user, question='会话B', answer='答B', session_id='session-b'
+    )
+    session_q, session_a, _, _ = ai_views.get_user_chat_context(
+        test_user.username, session_id='session-a'
+    )
+    assert session_q == ['会话A']
+    assert session_a == ['答A']
+
     history = ai_views.build_chat_history(['q'], ['a'])
     assert history == [{'role': 'user', 'content': 'q'},
                        {'role': 'assistant', 'content': 'a'}]
 
 
 def test_get_chat_history_view(auth_client, test_user):
-    ChatHistory.objects.create(username=test_user, question='问题', answer='回答')
+    ChatHistory.objects.create(username=test_user, question='问题', answer='回答',
+                               session_id='session-a')
     url = reverse('Dashboard:language_chat_history')
 
     assert auth_client.get(url).json()['status'] == 'error'
     assert auth_client.get(url, {'before': 'bad'}).json()['status'] == 'error'
-    response = auth_client.get(url, {'before': '2020-01-01T00:00:00'})
+    # 向更早翻页：未来时间点应包含该记录
+    response = auth_client.get(url, {'before': '2030-01-01T00:00:00'})
     assert response.json()['status'] == 'success'
     assert response.json()['messages'][0]['question'] == '问题'
+    # 早于记录的时间点不应再返回
+    assert auth_client.get(url, {'before': '2020-01-01T00:00:00'}).json()['messages'] == []
+    # 指定会话时只返回该会话记录
+    assert auth_client.get(url, {
+        'before': '2030-01-01T00:00:00', 'session_id': 'session-a'
+    }).json()['messages'][0]['question'] == '问题'
+    assert auth_client.get(url, {
+        'before': '2030-01-01T00:00:00', 'session_id': 'session-b'
+    }).json()['messages'] == []
+
+
+def test_get_chat_history_legacy_session_filter(auth_client, test_user):
+    """session_id 为 NULL 的旧记录必须按 __legacy__ 仍能查到。"""
+    legacy = ChatHistory.objects.create(
+        username=test_user, question='旧问题', answer='旧回答', session_id=None
+    )
+    ChatHistory.objects.create(
+        username=test_user, question='新问题', answer='新回答', session_id='session-a'
+    )
+    url = reverse('Dashboard:language_chat_history')
+
+    data = auth_client.get(url, {
+        'before': '2030-01-01T00:00:00', 'session_id': '__legacy__'
+    }).json()
+    assert [item['chat_id'] for item in data['messages']] == [legacy.chat_id]
+    assert data['messages'][0]['session_id'] == ''
+
+    # 不带 session_id 时仍展示全部记录（侧栏兼容旧行为）
+    all_ids = [item['chat_id'] for item in auth_client.get(
+        url, {'before': '2030-01-01T00:00:00'}
+    ).json()['messages']]
+    assert len(all_ids) == 2
+
+
+def test_chat_delete_message_view(auth_client, test_user):
+    own = ChatHistory.objects.create(
+        username=test_user, question='我的问题', answer='我的回答', session_id='session-a'
+    )
+    from User.models import User
+    other_user = User.objects.create(username='other_user', password='md5$test', name='other_user')
+    other = ChatHistory.objects.create(
+        username=other_user, question='他人问题', answer='他人回答', session_id='session-b'
+    )
+    url = reverse('Dashboard:language_chat_delete_message')
+
+    assert auth_client.post(url, {'chat_id': 'abc'}).json()['status'] == 'error'
+    response = auth_client.post(url, {'chat_id': str(other.chat_id)})
+    assert response.status_code == 404
+    assert ChatHistory.objects.filter(chat_id=other.chat_id).exists()
+
+    response = auth_client.post(url, {'chat_id': str(own.chat_id)})
+    assert response.json() == {'status': 'success', 'deleted_chat_id': own.chat_id}
+    assert not ChatHistory.objects.filter(chat_id=own.chat_id).exists()
+
+
+def _reload_session(client):
+    """测试客户端会缓存 session 对象，POST 后需强制重新读取。"""
+    if hasattr(client, '_session'):
+        del client._session
+    return client.session
+
+
+def test_chat_session_new_and_select_views(auth_client):
+    new_url = reverse('Dashboard:language_chat_new_session')
+    select_url = reverse('Dashboard:language_chat_select_session')
+
+    response = auth_client.post(new_url, {'session_id': 'front-end-id'})
+    assert response.json() == {'status': 'success', 'session_id': 'front-end-id'}
+    assert _reload_session(auth_client)['chat_session_id'] == 'front-end-id'
+
+    # 为空时由后端生成
+    generated = auth_client.post(new_url, {}).json()['session_id']
+    assert generated and _reload_session(auth_client)['chat_session_id'] == generated
+
+    # __legacy__ 归一为空串，表示浏览未归属会话的旧历史
+    auth_client.post(select_url, {'session_id': '__legacy__'})
+    assert _reload_session(auth_client)['chat_session_id'] == ''
+    auth_client.post(select_url, {'session_id': 'session-x'})
+    assert _reload_session(auth_client)['chat_session_id'] == 'session-x'
+
+
+def test_chat_clear_session_view(auth_client, test_user):
+    ChatHistory.objects.create(
+        username=test_user, question='A1', answer='答1', session_id='session-a'
+    )
+    ChatHistory.objects.create(
+        username=test_user, question='A2', answer='答2', session_id='session-a'
+    )
+    kept = ChatHistory.objects.create(
+        username=test_user, question='B1', answer='答1', session_id='session-b'
+    )
+    legacy = ChatHistory.objects.create(
+        username=test_user, question='旧', answer='旧答', session_id=None
+    )
+    url = reverse('Dashboard:language_chat_session_clear')
+
+    response = auth_client.post(url, {
+        'session_id': 'session-a', 'new_session_id': 'brand-new'
+    })
+    data = response.json()
+    assert data['status'] == 'success'
+    assert data['deleted_count'] == 2
+    assert data['session_id'] == 'brand-new'
+    assert _reload_session(auth_client)['chat_session_id'] == 'brand-new'
+    assert ChatHistory.objects.filter(session_id='session-a').count() == 0
+    assert ChatHistory.objects.filter(chat_id=kept.chat_id).exists()
+    assert ChatHistory.objects.filter(chat_id=legacy.chat_id).exists()
+
+    # 旧历史未归属会话，禁止整段清空
+    response = auth_client.post(url, {'session_id': '__legacy__'})
+    assert response.status_code == 400
+    assert ChatHistory.objects.filter(chat_id=legacy.chat_id).exists()
+
+
+def test_language_chat_page_renders_session_and_sidebar(auth_client, test_user):
+    legacy = ChatHistory.objects.create(
+        username=test_user, question='侧栏问题', answer='侧栏回答', session_id=None
+    )
+    response = auth_client.get(reverse('Dashboard:language_chat'))
+    assert response.status_code == 200
+
+    session_id = response.context['initial_session_id']
+    assert session_id and session_id in response.content.decode()
+    html = response.content.decode()
+    assert 'data-chat-id="%s"' % legacy.chat_id in html
+    assert '未归属' in html
+    assert 'data-session-id=""' in html
+
+
+def test_chat_post_does_not_inherit_other_session_context(auth_client, test_user, monkeypatch):
+    """点新对话后发送消息时，不能继承其他会话的上下文。"""
+    ChatHistory.objects.create(
+        username=test_user, question='旧会话问题', answer='旧会话回答', session_id='session-a'
+    )
+    captured = {}
+
+    def fake_chat(text, history, allow_search=False):
+        captured['history'] = history
+        return ai_views.ChatAnswer(text='新回答')
+
+    monkeypatch.setattr(ai_views, 'chat', fake_chat)
+    response = auth_client.post(
+        reverse('Dashboard:language_chat'),
+        {'language_text': '新会话问题', 'session_id': 'session-new'},
+        HTTP_X_REQUESTED_WITH='XMLHttpRequest',
+    )
+    data = response.json()
+    assert data['status'] == 'success'
+    assert captured['history'] == []
+    assert ChatHistory.objects.get(chat_id=data['chat_id']).session_id == 'session-new'
+
+
+def test_language_chat_post_with_legacy_session_keeps_null(auth_client, test_user, monkeypatch):
+    """在未归属会话里继续对话时，新记录仍为 NULL，不会凭空归属到新会话。"""
+    monkeypatch.setattr(
+        ai_views, 'chat',
+        lambda text, history, allow_search=False: ai_views.ChatAnswer(text='回答')
+    )
+    url = reverse('Dashboard:language_chat')
+    response = auth_client.post(
+        url,
+        {'language_text': '旧会话里的问题', 'session_id': '__legacy__'},
+        HTTP_X_REQUESTED_WITH='XMLHttpRequest',
+    )
+    data = response.json()
+    assert data['status'] == 'success'
+    record = ChatHistory.objects.get(chat_id=data['chat_id'])
+    assert record.session_id is None
+    assert record.question == '旧会话里的问题'
 
 
 def test_history_answer_text_appends_sources():
@@ -473,3 +722,47 @@ def test_rate_limit_and_classify_error():
     assert ai_views._retry_on_transient_error(lambda: 'ok') == 'ok'
     error = SimpleNamespace(status_code=429)
     assert ai_views.classify_ai_error(error) == 'rate_limit'
+
+
+def test_rate_limit_plain_form_redirects_with_message(auth_client):
+    """普通表单超限回到来源/首页并给出消息，而不是直接展示 JSON。"""
+    url = reverse('Dashboard:language_translation')
+    for _ in range(10):
+        assert auth_client.post(url, {'language_text': ''}).status_code == 200
+
+    response = auth_client.post(url, {'language_text': ''})
+    assert response.status_code == 302
+    assert response['Location'] == '/'
+
+
+def test_rate_limit_ajax_returns_json_429(auth_client):
+    url = reverse('Dashboard:language_translation')
+    for _ in range(10):
+        auth_client.post(url, {'language_text': ''})
+
+    response = auth_client.post(
+        url, {'language_text': ''}, HTTP_X_REQUESTED_WITH='XMLHttpRequest'
+    )
+    assert response.status_code == 429
+    data = response.json()
+    assert data['status'] == 'error'
+    assert data['retry_after'] >= 1
+
+
+def test_translation_memory_list_paginates(auth_client, test_user):
+    """翻译记忆按分页展示，总数用 paginator.count 而非当前页长度。"""
+    for i in range(25):
+        TranslationMemory.objects.create(
+            source_text='原文%d' % i, translated_text='译文%d' % i,
+            username=test_user.username,
+        )
+    url = reverse('Dashboard:translation_memory_list')
+
+    response = auth_client.get(url)
+    assert response.context['total_count'] == 25
+    assert len(response.context['memories']) == 20
+    assert response.context['paginator'].num_pages == 2
+    assert 'page=2' in response.content.decode()
+
+    response = auth_client.get(url, {'page': 2})
+    assert len(response.context['memories']) == 5

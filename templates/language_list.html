@@ -4,7 +4,7 @@
 {% block title %}语言数据管理 - 濒危语言保护平台{% endblock %}
 
 {% block extra_css %}
-<link rel="stylesheet" href="{% static 'css/language_list.css' %}">
+<link rel="stylesheet" href="{% static 'css/language_list.css' %}?v={{ static_version }}">
 {% endblock %}
 
 {% block content %}
@@ -138,7 +138,7 @@
         <i class="bi bi-plus-lg"></i> 新增语言
     </button>
     <button type="button" class="action-btn action-btn-primary" onclick="showModal('fileModal')">
-        <i class="bi bi-upload"></i> CSV批量导入
+        <i class="bi bi-upload"></i> 批量导入
     </button>
 </div>
 {% endif %}
@@ -147,7 +147,7 @@
 <div class="data-table-card mb-3" style="padding:1rem 1.2rem;">
     <div class="d-flex justify-content-between align-items-center flex-wrap gap-2">
         <div>
-            <strong>最近一次 CSV 导入：</strong>
+            <strong>最近一次批量导入{% if csv_result.format %}（{{ csv_result.format }}{% if csv_result.filename %}：{{ csv_result.filename }}{% endif %}）{% endif %}：</strong>
             成功 {{ csv_result.success }} 条，失败 {{ csv_result.failed }} 条
         </div>
         {% if csv_result.errors %}
@@ -173,13 +173,17 @@
             <i class="bi bi-list-ul text-primary"></i>
             语言数据列表
             <span class="data-table-count">(共 {{ paginator.count }} 条记录)</span>
+            {% if legacy_level == 'awakening' %}
+            <span class="data-table-count">· 已筛选：正在复苏</span>
+            <a href="{% url 'Dashboard:language_list' %}" class="ms-2 small" style="color:#0f766e;text-decoration:none;">清除筛选</a>
+            {% endif %}
         </div>
     </div>
     <div class="table-responsive">
         <table class="table data-table">
             <thead>
                 <tr>
-                    <th>ID</th>
+                    <th>序号</th>
                     <th>语言名称</th>
                     <th>濒危程度</th>
                     <th>使用者数量</th>
@@ -187,7 +191,7 @@
                     <th>代际传承</th>
                     <th>语言家族</th>
                     <th>国家/地区</th>
-                    <th>操作</th>
+                    {% if is_admin %}<th>操作</th>{% endif %}
                 </tr>
             </thead>
             <tbody>
@@ -196,7 +200,7 @@
                     data-language-name="{{ language.language_name|default:'' }}"
                     data-legacy-level="{{ language.legacy_endangerment_level|default:'' }}"
                     data-elcat-level="{{ language.level_of_endangerment|default:'' }}"
-                    data-speakers="{{ language.number_of_speakers|default:'' }}"
+                    data-speakers="{% if language.number_of_speakers is not None %}{{ language.number_of_speakers }}{% endif %}"
                     data-trend="{{ language.speaker_trends|default:'' }}"
                     data-transmission="{{ language.intergenerational_transmission|default:'' }}"
                     data-family="{{ language.language_family|default:'' }}"
@@ -226,13 +230,13 @@
                             <span class="elcat-tag">ELCat · {{ language.elcat_level_display }}</span>
                         {% endif %}
                     </td>
-                    <td>{{ language.number_of_speakers|default:"-" }}</td>
+                    <td>{% if language.number_of_speakers is not None %}{{ language.number_of_speakers }}{% else %}-{% endif %}</td>
                     <td>
                         {% with trend=language.speaker_trends %}
                         {% if trend == '-1' %}
                             <span class="text-success"><i class="bi bi-arrow-up-circle-fill"></i> {{ language.speaker_trend_display }}</span>
                         {% elif trend == '1' or trend == '2' %}
-                            <span style="color:#d97706;"><i class="bi bi-dash-circle-fill"></i> {{ language.speaker_trend_display }}</span>
+                            <span style="color:#d97706;"><i class="bi bi-arrow-down-right-circle-fill"></i> {{ language.speaker_trend_display }}</span>
                         {% elif trend == '3' or trend == '4' or trend == '5' %}
                             <span class="text-danger"><i class="bi bi-arrow-down-circle-fill"></i> {{ language.speaker_trend_display }}</span>
                         {% else %}
@@ -243,6 +247,7 @@
                     <td>{{ language.transmission_display }}</td>
                     <td>{{ language.language_family|default:"未记录" }}</td>
                     <td>{{ language.country|default:"未记录" }}</td>
+                    {% if is_admin %}
                     <td>
                         <button type="button" class="btn btn-sm btn-outline-primary me-1" onclick="openUpdateModal({{ forloop.counter }})" title="编辑">
                             <i class="bi bi-pencil"></i>
@@ -251,14 +256,19 @@
                             <i class="bi bi-trash"></i>
                         </button>
                     </td>
+                    {% endif %}
                 </tr>
                 {% empty %}
                 <tr>
-                    <td colspan="9">
+                    <td colspan="{% if is_admin %}9{% else %}8{% endif %}">
                         <div class="empty-state">
                             <i class="bi bi-inbox"></i>
                             <h5>暂无数据</h5>
-                            <p>点击"新增语言"或"CSV批量导入"添加数据</p>
+                            {% if is_admin %}
+                            <p>点击"新增语言"或"批量导入"添加数据</p>
+                            {% else %}
+                            <p>暂无可查看的语言数据，请联系管理员添加</p>
+                            {% endif %}
                         </div>
                     </td>
                 </tr>
@@ -547,28 +557,47 @@
     </div>
 </form>
 
-<!-- CSV导入模态框 -->
+<!-- 批量导入模态框 -->
 <form method="post" enctype="multipart/form-data">
     {% csrf_token %}
     <div class="modal fade" id="fileModal" tabindex="-1" aria-hidden="true">
-        <div class="modal-dialog">
+        <div class="modal-dialog modal-lg">
             <div class="modal-content">
                 <div class="modal-header">
-                    <h5 class="modal-title"><i class="bi bi-upload me-2"></i>CSV批量导入</h5>
+                    <h5 class="modal-title"><i class="bi bi-upload me-2"></i>批量导入</h5>
                     <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
                 </div>
                 <div class="modal-body">
-                    <div class="alert alert-info">
+                    <div class="alert alert-info mb-3">
                         <i class="bi bi-info-circle-fill me-2"></i>
-                        <strong>格式要求：</strong><br>
-                        1. CSV文件编码：UTF-8 或 GBK<br>
-                        2. 第一行为表头，将被自动跳过<br>
-                        3. 数据列：语言名称,濒危程度,使用者数量,趋势,代际传承,语言家族,国家,详细信息
+                        <strong>支持格式：</strong>
+                        .csv / .txt / .tsv / .md（Markdown）/ .json / .xlsx / .xlsm / .xls（旧版 Excel），文件大小不超过 10MB。
+                        <br>
+                        <strong>数据列（8 列）：</strong>
+                        语言名称, 濒危程度, 使用者数量, 趋势, 代际传承, 语言家族, 国家, 详细信息。
+                        <br>
+                        首行可为表头（中/英文列名会自动识别，如「语言名称 / language_name」），无表头时按位置顺序解析；
+                        .md 需使用 GFM 管道表格或「字段: 值」块；.json 为对象数组或二维数组。
+                        文本编码自动识别 UTF-8 / UTF-16 / UTF-32（含 BOM）/ GB18030（兼容 GBK）。
+                        Excel 取第一个工作表，单次最多 20000 行、每格 2000 字符。
                     </div>
                     <div class="mb-3">
-                        <label class="form-label">选择CSV文件 *</label>
-                        <input type="file" class="form-control" name="myFile" accept=".csv,.txt" required>
-                        <div class="form-text">支持 .csv 和 .txt 格式，文件大小不超过 10MB</div>
+                        <label class="form-label">下载导入模板</label>
+                        <div class="d-flex flex-wrap gap-2">
+                            <a class="btn btn-sm btn-outline-secondary" href="{% url 'Dashboard:import_template' fmt='csv' %}">.csv</a>
+                            <a class="btn btn-sm btn-outline-secondary" href="{% url 'Dashboard:import_template' fmt='tsv' %}">.tsv</a>
+                            <a class="btn btn-sm btn-outline-secondary" href="{% url 'Dashboard:import_template' fmt='txt' %}">.txt</a>
+                            <a class="btn btn-sm btn-outline-secondary" href="{% url 'Dashboard:import_template' fmt='md' %}">.md</a>
+                            <a class="btn btn-sm btn-outline-secondary" href="{% url 'Dashboard:import_template' fmt='json' %}">.json</a>
+                            <a class="btn btn-sm btn-outline-secondary" href="{% url 'Dashboard:import_template' fmt='xlsx' %}">.xlsx</a>
+                        </div>
+                        <div class="form-text">按模板填写后再上传，可减少列错位；缺列会自动补默认值。</div>
+                    </div>
+                    <div class="mb-3">
+                        <label class="form-label">选择导入文件 *</label>
+                        <input type="file" class="form-control" name="myFile"
+                               accept=".csv,.txt,.tsv,.md,.markdown,.xlsx,.xlsm,.xls,.json" required>
+                        <div class="form-text">支持 .csv / .txt / .tsv / .md / .json / .xlsx / .xlsm / .xls，最大 10MB</div>
                     </div>
                 </div>
                 <div class="modal-footer">
@@ -584,7 +613,7 @@
 {% endblock %}
 
 {% block extra_js %}
-<script src="{% static 'js/echarts.min.js' %}"></script>
+<script src="{% static 'js/echarts.min.js' %}?v={{ static_version }}"></script>
 {{ data|json_script:"chart-data" }}
-<script src="{% static 'js/language_list.js' %}"></script>
+<script src="{% static 'js/language_list.js' %}?v={{ static_version }}"></script>
 {% endblock %}

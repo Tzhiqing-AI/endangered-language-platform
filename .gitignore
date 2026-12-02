@@ -48,6 +48,12 @@ _probe_*.py
 _cov.txt
 _perf_check.txt
 _routes.txt
+_db_counts.*
+
+# 一次性探针脚本产物（勿提交）
+catboost_info/
+pytest-of-*/
+.pytest_cache/
 
 # ML 训练数据、模型与报告（仅代码与配置进库）
 ml/artifacts/

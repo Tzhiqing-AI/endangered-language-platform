@@ -3,17 +3,25 @@ try {
     chartData = JSON.parse(document.getElementById('chart-data').textContent || '{}');
 } catch (e) { chartData = {}; }
 
+    // CSV 公式注入防护：以 = + - @ 或制表符/回车开头的单元格会被
+    // Excel/WPS 当作公式执行，前置单引号强制按文本处理。
+    function csvSafeCell(value) {
+        var text = String(value == null ? '' : value);
+        if (/^[=+\-@\t\r]/.test(text)) {
+            text = "'" + text;
+        }
+        return '"' + text.replace(/"/g, '""') + '"';
+    }
+
     document.getElementById('downloadCsvErrors')?.addEventListener('click', function() {
         var source = document.getElementById('csv-import-errors');
         if (!source) return;
         var errors = JSON.parse(source.textContent || '[]');
-        var content = '\ufeff错误信息\r\n' + errors.map(function(e) {
-            return '"' + String(e).replace(/"/g, '""') + '"';
-        }).join('\r\n');
+        var content = '\ufeff错误信息\r\n' + errors.map(csvSafeCell).join('\r\n');
         var blob = new Blob([content], {type: 'text/csv;charset=utf-8'});
         var link = document.createElement('a');
         link.href = URL.createObjectURL(blob);
-        link.download = 'csv_import_errors.csv';
+        link.download = 'import_errors.csv';
         link.click();
         URL.revokeObjectURL(link.href);
     });

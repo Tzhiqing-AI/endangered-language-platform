@@ -82,7 +82,7 @@
 {% endblock %}
 
 {% block extra_js %}
-<script src="{% static 'js/echarts.min.js' %}"></script>
+<script src="{% static 'js/echarts.min.js' %}?v={{ static_version }}"></script>
 <script>
 (function() {
     var userId = '{{ neo4j_id }}';

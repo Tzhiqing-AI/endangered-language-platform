@@ -46,6 +46,7 @@
 
     .glossary-table {
         width: 100%;
+        min-width: 560px;
         border-collapse: collapse;
     }
 
@@ -105,10 +106,17 @@
         display: flex;
         gap: 1rem;
         margin-bottom: 1.5rem;
+        flex-wrap: wrap;
     }
 
     .search-bar input, .search-bar select {
         flex: 1;
+        min-width: 0;
+    }
+
+    .glossary-table-wrap {
+        overflow-x: auto;
+        -webkit-overflow-scrolling: touch;
     }
 
     .modal-content {
@@ -155,7 +163,7 @@
     <div class="container">
         <!-- 搜索和筛选 -->
         <div class="search-bar">
-            <form method="get" style="display: flex; gap: 1rem; width: 100%;">
+            <form method="get" style="display: flex; gap: 1rem; width: 100%; flex-wrap: wrap;">
                 <input type="text" name="search" class="form-control" placeholder="搜索术语或翻译..."
                        value="{{ search }}">
                 <select name="category" class="form-select" style="max-width: 200px;">
@@ -179,6 +187,7 @@
                 </button>
             </div>
             {% if glossaries %}
+            <div class="glossary-table-wrap">
             <table class="glossary-table">
                 <thead>
                     <tr>
@@ -220,6 +229,7 @@
                     {% endfor %}
                 </tbody>
             </table>
+            </div>
             {% else %}
             <div class="empty-state">
                 <i class="bi bi-book" style="font-size: 4rem;"></i>

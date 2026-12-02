@@ -154,8 +154,13 @@
             {% if related_posts %}
             <div class="card">
                 <div class="card-header bg-primary text-white">
+                    {% if related_posts_source == 'semantic' %}
                     <i class="bi bi-cpu me-2"></i>语义推荐
                     <small class="float-end opacity-75">ChromaDB</small>
+                    {% else %}
+                    <i class="bi bi-collection me-2"></i>相关推荐
+                    <small class="float-end opacity-75">同分类/标签</small>
+                    {% endif %}
                 </div>
                 <div class="list-group list-group-flush">
                     {% for rp in related_posts %}

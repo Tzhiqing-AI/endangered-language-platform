@@ -21,6 +21,9 @@ services:
     command: ["redis-server", "--appendonly", "yes"]
     volumes:
       - redis_data:/data
+    ports:
+      # 只绑回环，供宿主机直跑的 Django 连接，不暴露到局域网
+      - "127.0.0.1:6379:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s
@@ -31,6 +34,9 @@ services:
     image: mongo:7
     volumes:
       - mongo_data:/data/db
+    ports:
+      # 只绑回环，供宿主机直跑的 Django 连接，不暴露到局域网
+      - "127.0.0.1:27017:27017"
     healthcheck:
       test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
       interval: 10s
@@ -44,6 +50,8 @@ services:
     ports:
       - "8001:8000"
 
+  # 注意：本机当前已有手工 `docker run` 启动的 neo4j 容器占用宿主机 7474/7687。
+  # 若要改由 compose 管理 Neo4j，必须先停止该手工容器，否则端口映射冲突。
   neo4j:
     image: neo4j:5.26.0-community
     environment:

@@ -7,8 +7,8 @@
 <style>
     .translation-panels {
         display: grid;
-        grid-template-columns: 1fr 60px 1fr;
-        gap: 0;
+        grid-template-columns: 1fr 1fr;
+        gap: 1rem;
         align-items: stretch;
         margin-bottom: 2rem;
     }
@@ -45,6 +45,15 @@
         font-size: 1rem;
         color: var(--accent-500, #0f766e);
     }
+    .panel-source-hint {
+        margin-left: auto;
+        font-size: 0.6875rem;
+        font-weight: 500;
+        letter-spacing: 0;
+        text-transform: none;
+        color: var(--primary-400, #94a3b8);
+        white-space: nowrap;
+    }
     .translation-textarea {
         flex: 1;
         border: 1px solid var(--border-color, rgba(15,23,42,0.08));
@@ -75,34 +84,6 @@
         color: var(--primary-800, #1e293b);
         white-space: pre-wrap;
         word-break: break-word;
-    }
-    .swap-btn-wrapper {
-        display: flex;
-        align-items: center;
-        justify-content: center;
-    }
-    .swap-btn {
-        width: 44px;
-        height: 44px;
-        border-radius: 50%;
-        background: linear-gradient(135deg, var(--accent-500, #0f766e) 0%, var(--accent-600, #4f46e5) 100%);
-        color: white;
-        border: none;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        cursor: pointer;
-        transition: all 0.3s;
-        box-shadow: 0 4px 12px rgba(99,102,241,0.3);
-        z-index: 10;
-        position: relative;
-    }
-    .swap-btn:hover {
-        transform: scale(1.1) rotate(180deg);
-        box-shadow: 0 6px 20px rgba(99,102,241,0.4);
-    }
-    .swap-btn i {
-        font-size: 1.25rem;
     }
     .translate-search-wrap {
         display: flex;
@@ -199,6 +180,10 @@
         font-size: 0.8125rem;
         color: var(--primary-400, #64748b);
     }
+    .char-count.is-over {
+        color: #dc2626;
+        font-weight: 600;
+    }
     .copy-btn {
         background: transparent;
         border: 1.5px solid var(--border-color, rgba(15,23,42,0.08));
@@ -278,9 +263,6 @@
             grid-template-columns: 1fr;
             gap: 1rem;
         }
-        .swap-btn-wrapper {
-            transform: rotate(90deg);
-        }
     }
 </style>
 {% endblock %}
@@ -334,14 +316,9 @@
         <div class="translation-panel" style="position: relative; z-index: 2;">
             <div class="panel-label">
                 <i class="bi bi-pencil-square"></i> 输入原文
+                <span class="panel-source-hint">源语言：任意濒危语言 → 中文</span>
             </div>
-            <textarea class="translation-textarea" name="language_text" id="sourceText" placeholder="请输入需要翻译的濒危语言内容..." oninput="updateCharCount()">{{ language_text|default:'' }}</textarea>
-        </div>
-
-        <div class="swap-btn-wrapper" style="position: relative; z-index: 3;">
-            <button type="button" class="swap-btn" title="交换语言" onclick="swapText()">
-                <i class="bi bi-arrow-left-right"></i>
-            </button>
+            <textarea class="translation-textarea" name="language_text" id="sourceText" maxlength="{{ text_max_chars|default:5000 }}" placeholder="请输入需要翻译的濒危语言内容..." oninput="updateCharCount()">{{ language_text|default:'' }}</textarea>
         </div>
 
         <div class="translation-panel" id="resultPanel" style="position: relative; z-index: 2;">
@@ -367,36 +344,33 @@
         <i class="bi bi-chat-quote"></i> 常用翻译短语
     </div>
     <div>
-        <span class="phrase-chip" onclick="setPhrase('你好')">你好</span>
-        <span class="phrase-chip" onclick="setPhrase('谢谢')">谢谢</span>
-        <span class="phrase-chip" onclick="setPhrase('这个用你们的语言怎么说')">这个用你们的语言怎么说</span>
-        <span class="phrase-chip" onclick="setPhrase('再见')">再见</span>
-        <span class="phrase-chip" onclick="setPhrase('请帮助我保护我们的语言')">请帮助我保护我们的语言</span>
-        <span class="phrase-chip" onclick="setPhrase('我们的语言正在消失')">我们的语言正在消失</span>
+        <span class="phrase-chip" onclick="setPhrase('ᠮᠠᠨᠵᡠ')" title="满语">满语 · ᠮᠠᠨᠵᡠ</span>
+        <span class="phrase-chip" onclick="setPhrase('Aloha')" title="夏威夷语">夏威夷语 · Aloha</span>
+        <span class="phrase-chip" onclick="setPhrase('ᎣᏏᏲ')" title="切罗基语">切罗基语 · ᎣᏏᏲ</span>
+        <span class="phrase-chip" onclick="setPhrase('Dia duit')" title="爱尔兰语">爱尔兰语 · Dia duit</span>
+        <span class="phrase-chip" onclick="setPhrase('ḥaweḥtuʔis')" title="努特卡语">努特卡语 · ḥaweḥtuʔis</span>
     </div>
 </div>
 
 <script>
+var CHAR_LIMIT = {{ text_max_chars|default:5000 }};
+
 function updateCharCount() {
     var textarea = document.getElementById('sourceText');
     if (textarea) {
         var text = textarea.value;
         var charCount = document.getElementById('charCount');
         if (charCount) {
-            charCount.textContent = text.length + ' 字';
-        }
-    }
-}
-
-function swapText() {
-    var source = document.getElementById('sourceText');
-    var resultEl = document.getElementById('resultText');
-    if (source && resultEl) {
-        var resultText = resultEl.textContent.trim();
-        if (resultText && resultText !== '翻译结果将显示在这里...') {
-            source.value = resultText;
-            updateCharCount();
-            source.focus();
+            var reached = text.length >= CHAR_LIMIT;
+            charCount.textContent = text.length + ' / ' + CHAR_LIMIT + ' 字';
+            charCount.classList.toggle('is-over', reached);
+            if (text.length > CHAR_LIMIT) {
+                charCount.title = '已超出 ' + CHAR_LIMIT + ' 字上限，请删减后再提交';
+            } else if (reached) {
+                charCount.title = '已达 ' + CHAR_LIMIT + ' 字上限，无法继续输入';
+            } else {
+                charCount.title = '';
+            }
         }
     }
 }

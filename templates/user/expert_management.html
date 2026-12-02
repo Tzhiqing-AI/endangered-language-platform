@@ -69,7 +69,7 @@
                                 <small class="text-muted">@{{ app.applicant.username }}</small>
                             </td>
                             <td>{{ app.get_field_display }}</td>
-                            <td>{{ app.languages|truncatewords:2 }}</td>
+                            <td>{{ app.languages|truncatechars:24 }}</td>
                             <td>{{ app.created_at|date:"Y-m-d H:i" }}</td>
                             <td>
                                 <a href="{% url 'User:expert_application_review' app.pk %}" class="btn btn-sm btn-primary">

@@ -7,22 +7,27 @@ Dashboard AI 功能视图
 import json
 import logging
 import time
+import uuid
 from dataclasses import dataclass, field
 from typing import Tuple, List
 
 from django.shortcuts import render
 from django.http import JsonResponse
 from django.contrib import messages
+from django.core.paginator import Paginator
 from django.utils import timezone
 from django.db.models import Q
 from django.views.decorators.csrf import csrf_protect
+from django.views.decorators.http import require_POST
 
 from Dashboard.models import Language, LEGACY_LEVEL_LABELS, ELCAT_LEVEL_LABELS
 from User.models import ChatHistory, User
 from Dashboard.common import (
-    get_user_context, get_chart_data, get_openai_client, build_country_counter,
-    display_language_name,
+    get_user_context, get_chart_data, get_overview_stats, get_openai_client,
+    build_country_counter, display_language_name, split_family_parts,
+    split_country_parts,
     ENDANGERMENT_LEVELS, CHAT_HISTORY_LIMIT, CHAT_RECENT_LIMIT,
+    CHAT_SIDEBAR_LIMIT, pagination_window,
     OPENAI_MODEL, OPENAI_TEMPERATURE,
 )
 from Dashboard.constants import (
@@ -164,6 +169,55 @@ def _retry_on_transient_error(func, *args, max_retries=AI_MAX_RETRIES, **kwargs)
     raise last_exc
 
 
+# 翻译 / 洞察页输入框的字数上限（前后端共用同一个阈值）
+TEXT_INPUT_MAX_CHARS = 5000
+
+# 翻译记忆库列表每页条数
+TRANSLATION_MEMORY_PAGE_SIZE = 20
+
+
+def _text_char_length(text: str) -> int:
+    """按 UTF-16 码元计数，与浏览器 maxlength、JS String.length 完全一致。"""
+    return len((text or '').encode('utf-16-le')) // 2
+
+
+def _build_translation_context(
+    user,
+    name,
+    *,
+    language_text: str = '',
+    result: str = '',
+    memory_match=None,
+    glossary_terms=None,
+    search_available: bool = False,
+    web_search_requested: bool = False,
+) -> dict:
+    """翻译页统一上下文。
+
+    成功、超长报错、其他失败三条路径都走这里，保证原文 language_text 一定回填，
+    同时统一提供侧栏数据与前端字数上限。
+    """
+    from Dashboard.models import Glossary, TranslationMemory
+
+    return {
+        'name': name,
+        'username': user.username if user else '',
+        'result': result,
+        'memory_match': memory_match,
+        'glossary_terms': list(glossary_terms or []),
+        'recent_translations': TranslationMemory.objects.filter(
+            username=user.username if user else None
+        ).order_by('-created_at')[:10],
+        'popular_glossary': Glossary.objects.filter(
+            is_approved=True
+        ).order_by('-id')[:20],
+        'search_available': search_available,
+        'web_search_requested': web_search_requested,
+        'language_text': language_text,
+        'text_max_chars': TEXT_INPUT_MAX_CHARS,
+    }
+
+
 @rate_limit(max_requests=10, window_seconds=60)
 @login_required_redirect
 def language_translation(request):
@@ -177,6 +231,7 @@ def language_translation(request):
     from django.db.models import Q
 
     user, name, _ = get_user_context(request)
+    language_text = ''
     result = ''
     memory_match = None
     glossary_terms = []
@@ -187,29 +242,24 @@ def language_translation(request):
         language_text = request.POST.get('language_text', '').strip()
         web_search_requested = request.POST.get('web_search') == '1'
 
-        if len(language_text) > 5000:
-            messages.error(request, "单次翻译内容不能超过 5000 个字符")
-            return render(request, 'language_translation.html', {
-                'name': name,
-                'username': user.username,
-                'result': '',
-                'memory_match': None,
-                'glossary_terms': [],
-                'search_available': search_available,
-                'web_search_requested': web_search_requested,
-            })
+        if _text_char_length(language_text) > TEXT_INPUT_MAX_CHARS:
+            messages.error(
+                request, f"单次翻译内容不能超过 {TEXT_INPUT_MAX_CHARS} 个字符"
+            )
+            return render(request, 'language_translation.html', _build_translation_context(
+                user, name,
+                language_text=language_text,
+                search_available=search_available,
+                web_search_requested=web_search_requested,
+            ))
 
         if not language_text:
             messages.warning(request, "请输入需要翻译的内容")
-            return render(request, 'language_translation.html', {
-                'name': name,
-                'username': user.username,
-                'result': '',
-                'memory_match': None,
-                'glossary_terms': [],
-                'search_available': search_available,
-                'web_search_requested': web_search_requested,
-            })
+            return render(request, 'language_translation.html', _build_translation_context(
+                user, name,
+                search_available=search_available,
+                web_search_requested=web_search_requested,
+            ))
 
         # 1. 先查询翻译记忆库（精确匹配）
         memory_match = TranslationMemory.objects.filter(
@@ -309,27 +359,15 @@ def language_translation(request):
                 messages.error(request, "翻译服务暂时不可用，请稍后重试")
                 result = ""
 
-    # 获取最近的翻译记录
-    recent_translations = TranslationMemory.objects.filter(
-        username=user.username if user else None
-    ).order_by('-created_at')[:10]
-
-    # 获取常用术语
-    popular_glossary = Glossary.objects.filter(
-        is_approved=True
-    ).order_by('-id')[:20]
-
-    return render(request, 'language_translation.html', {
-        'name': name,
-        'username': user.username,
-        'result': result,
-        'memory_match': memory_match,
-        'glossary_terms': glossary_terms,
-        'recent_translations': recent_translations,
-        'popular_glossary': popular_glossary,
-        'search_available': search_available,
-        'web_search_requested': web_search_requested,
-    })
+    return render(request, 'language_translation.html', _build_translation_context(
+        user, name,
+        language_text=language_text,
+        result=result,
+        memory_match=memory_match,
+        glossary_terms=glossary_terms,
+        search_available=search_available,
+        web_search_requested=web_search_requested,
+    ))
 
 
 @rate_limit(max_requests=8, window_seconds=60)
@@ -353,6 +391,7 @@ def language_visualization(request):
     user, name, _ = get_user_context(request)
     username = user.username if user else ''
     result = ""
+    language_text = ""
     search_available = search_is_available()
 
     if request.method == 'POST':
@@ -364,10 +403,15 @@ def language_visualization(request):
         # 传入用户意图；是否真正可用由 chat_with_web_search 判断并返回 disabled 状态
         allow_search = web_search_requested
 
-        if len(language_text) > 5000:
+        if _text_char_length(language_text) > TEXT_INPUT_MAX_CHARS:
             if request.headers.get('X-Requested-With') == 'XMLHttpRequest':
-                return JsonResponse({'status': 'error', 'message': '分析文本不能超过 5000 个字符'})
-            messages.warning(request, "分析文本不能超过 5000 个字符")
+                return JsonResponse({
+                    'status': 'error',
+                    'message': f'分析文本不能超过 {TEXT_INPUT_MAX_CHARS} 个字符',
+                })
+            messages.warning(
+                request, f"分析文本不能超过 {TEXT_INPUT_MAX_CHARS} 个字符"
+            )
         elif not language_text:
             if request.headers.get('X-Requested-With') == 'XMLHttpRequest':
                 return JsonResponse({'status': 'error', 'message': '请输入需要分析的文本'})
@@ -433,9 +477,11 @@ def language_visualization(request):
                 result = message
 
     chart_data = get_chart_data()
+    overview = get_overview_stats()
 
-    # 排除主流大语种，聚焦濒危语言（共享常量，见 Dashboard.constants）
-    total_languages = Language.objects.count()
+    # 与首页共用同一口径：total 为原始记录数
+    total_languages = overview['total_records']
+    # 覆盖率中的“名称”沿用原口径：排除占位名“未命名语言”
     named_languages = Language.objects.exclude(language_name='').exclude(
         language_name__startswith='未命名语言').count()
     focus = Language.objects.exclude(language_name='').exclude(
@@ -474,22 +520,21 @@ def language_visualization(request):
     )[:12])
 
     awakening = list(Language.objects.filter(
-        level_of_endangerment='awakening'
+        legacy_endangerment_level='awakening'
     ).exclude(language_name='').order_by('language_name').values(
         'language_id', 'language_name', 'number_of_speakers', 'country'
     )[:12])
     dormant_count = Language.objects.filter(level_of_endangerment='dormant').count()
 
-    # 语系版图
-    family_stats = list(Language.objects.exclude(language_name='').filter(
-        language_family__isnull=False
-    ).exclude(
-        language_family=''
-    ).values('language_family').annotate(
-        count=Count('language_id')
-    ).order_by('-count')[:10])
-    family_data = [{'name': f['language_family'][:30], 'full': f['language_family'],
-                    'value': f['count']} for f in family_stats]
+    # 语系版图：与首页 count_distinct_families 共用第一层分段逻辑
+    family_counter = Counter()
+    for family_text in Language.objects.exclude(
+        language_family__isnull=True
+    ).exclude(language_family='').values_list('language_family', flat=True):
+        for family_name in split_family_parts(family_text):
+            family_counter[family_name] += 1
+    family_data = [{'name': family_name[:30], 'full': family_name, 'value': count}
+                   for family_name, count in family_counter.most_common(10)]
 
     # 国家分布（Language.country 可能是逗号分隔的多国）
     country_counter = build_country_counter()
@@ -570,7 +615,9 @@ def language_visualization(request):
                 'value': count} for code_id, count in bib_counter.most_common(10)]
     bib_data = [{'name': item['name'][:30], 'value': item['value']}
                 for item in top_bib]
-    bib_total = BibliographyLink.objects.count()
+    bib_langs = len(bib_counter)
+    bib_total = BibliographyLink.objects.filter(
+        source_id__in=real_source_ids).count()
     bib_real_links = sum(bib_counter.values())
 
     # 数据覆盖度（只统计 language 表中真实存在的语言 ID）
@@ -590,9 +637,6 @@ def language_visualization(request):
         SpeakerData.objects.filter(
             speaker_number__isnull=False).values_list('code_id', flat=True)
     ) & valid_language_ids)
-    bib_langs = len(set(
-        BibliographyLink.objects.values_list('code_id', flat=True)
-    ) & valid_language_ids)
     coverage = [
         ('名称', named_languages),
         ('国家', Language.objects.filter(
@@ -609,8 +653,37 @@ def language_visualization(request):
         'pct': round(value / total_languages * 100, 1) if total_languages else 0,
     } for label, value in coverage]
 
-    # 语言故事：挑选数据较完整的语言
-    story_ids = [2089, 4570, 1135, 2088, 3943, 4612]
+    # 语言故事：按主题筛选（有濒危活力叙述的语言），同一国家只取一条，
+    # 不再写死主键，数据更新后样本自动跟随
+    story_code_ids = list(
+        LanguageVitality.objects
+        .exclude(endangerment_level='')
+        .exclude(endangerment_level__isnull=True)
+        .values_list('code_id', flat=True)
+        .distinct()
+    )
+    story_ids = []
+    seen_countries = set()
+    candidates = Language.objects.filter(
+        language_id__in=story_code_ids,
+        legacy_endangerment_level__in=UNESCO_LEVEL_KEYS,
+    ).exclude(language_name='').exclude(
+        language_name__isnull=True
+    ).order_by('-number_of_speakers', 'language_id').values_list(
+        'language_id', 'country'
+    )[:60]
+    for code_id, country in candidates:
+        country_key = {
+            part.strip().casefold() for part in split_country_parts(country)
+            if part.strip()
+        }
+        if country_key and country_key & seen_countries:
+            continue
+        story_ids.append(code_id)
+        seen_countries |= country_key
+        if len(story_ids) >= 6:
+            break
+
     stories = []
     for story_id in story_ids:
         lang = Language.objects.filter(language_id=story_id).first()
@@ -662,6 +735,7 @@ def language_visualization(request):
     stats = {
         'total': total_languages,
         'named': named_languages,
+        'families': overview['families'],
         'unsafe': chart_data.get('unsafe', 0),
         'danger': chart_data.get('danger', 0),
         'endangered': chart_data.get('endangered', 0),
@@ -706,6 +780,8 @@ def language_visualization(request):
         'name': name,
         'username': username,
         'result': result,
+        'language_text': language_text,
+        'text_max_chars': TEXT_INPUT_MAX_CHARS,
         'endangerment_levels': ENDANGERMENT_LEVELS,
         'search_available': search_available,
     }
@@ -1103,12 +1179,18 @@ def offline_translation_fallback(language_text: str, failure: AIUnavailable,
     )
 
 
-def get_user_chat_context(username: str) -> Tuple[List, List, List, any]:
+# 前端用该哨兵值表示“未归属会话”的旧历史（数据库里 session_id 为 NULL）
+LEGACY_SESSION_ID = '__legacy__'
+
+
+def get_user_chat_context(username: str, session_id=None) -> Tuple[List, List, List, any]:
     """
     获取用户聊天历史上下文（用于构建 AI 对话历史）
 
     Args:
         username: 用户名
+        session_id: 指定后只返回该会话的记录；None 表示不限制（用于页面侧栏展示）；
+            LEGACY_SESSION_ID 表示 session_id 为 NULL 的旧历史（未归属会话）
 
     Returns:
         Tuple: (questions, answers, times, user_obj)
@@ -1124,9 +1206,14 @@ def get_user_chat_context(username: str) -> Tuple[List, List, List, any]:
         try:
             user_obj = LocalUser.objects.get(username=username)
             # 历史遗留的空白会话不参与展示与上下文，但不做物理删除
-            chat_history = ChatHistory.objects.filter(
-                username=username
-            ).exclude(question='').order_by('-timestamp')[:CHAT_HISTORY_LIMIT]
+            chat_history = ChatHistory.objects.filter(username=username)
+            if session_id == LEGACY_SESSION_ID:
+                chat_history = chat_history.filter(session_id__isnull=True)
+            elif session_id is not None:
+                chat_history = chat_history.filter(session_id=session_id)
+            chat_history = chat_history.exclude(
+                question=''
+            ).order_by('-timestamp')[:CHAT_HISTORY_LIMIT]
 
             for item in chat_history:
                 times.append(item.timestamp)
@@ -1136,6 +1223,27 @@ def get_user_chat_context(username: str) -> Tuple[List, List, List, any]:
             pass
 
     return questions, answers, times, user_obj
+
+
+def _get_chat_session_id(request) -> str:
+    """读取请求中的会话标识。
+
+    取值顺序：前端提交的 session_id（POST / GET / 请求头）→ 服务端记录的
+    当前会话 → Django 登录会话键兜底。前端生成的新会话由 session/new 接口
+    写入 Django session，因此刷新后仍然指向同一段对话。
+    """
+    raw = (
+        request.POST.get('session_id')
+        or request.GET.get('session_id')
+        or request.headers.get('X-Chat-Session-Id')
+        or ''
+    ).strip()
+    if not raw and 'chat_session_id' in request.session:
+        # 服务端显式记录了空值 → 当前正在浏览“未归属会话”的旧历史
+        raw = (request.session.get('chat_session_id') or '').strip() or LEGACY_SESSION_ID
+    if not raw:
+        raw = (request.session.session_key or '').strip()
+    return raw[:64]
 
 
 def build_chat_history(questions: List[str], answers: List[str]) -> List[dict]:
@@ -1168,12 +1276,27 @@ def language_chat(request):
     from django.http import JsonResponse
 
     username = request.session.get('username', '')
+    # 进入页面时确保存在当前会话，首条消息即归属于该会话；刷新后沿用同一个 id。
+    # 注意用 `not in`：切换“未归属会话”时服务端会显式写入空串，不能覆盖。
+    if request.method == 'GET' and 'chat_session_id' not in request.session:
+        request.session['chat_session_id'] = uuid.uuid4().hex
+    session_id = _get_chat_session_id(request)
     result = ''
+    last_chat_id = None
     language_text = ''
     search_available = search_is_available()
 
     user, name, _ = get_user_context(request)
     questions, answers, times, user_obj = get_user_chat_context(username)
+
+    # 侧栏展示所有历史（含 session_id 为 NULL 的旧记录），不受当前会话过滤影响
+    chat_entries = []
+    if username:
+        chat_entries = list(
+            ChatHistory.objects.filter(username=username)
+            .exclude(question='')
+            .order_by('-timestamp')[:CHAT_SIDEBAR_LIMIT]
+        )
 
     if request.method == 'POST':
         language_text = request.POST.get('language_text', '').strip()
@@ -1193,10 +1316,13 @@ def language_chat(request):
             messages.error(request, "用户会话异常，请重新登录")
         else:
             try:
-                # 只保留对话历史；system prompt 由 chat() 统一提供，避免两条 system 规则冲突
+                # 只保留当前会话的对话历史；system prompt 由 chat() 统一提供
+                session_questions, session_answers, _, _ = get_user_chat_context(
+                    username, session_id=session_id
+                )
                 history = []
-                recent_q = list(reversed(questions[:CHAT_RECENT_LIMIT]))
-                recent_a = list(reversed(answers[:CHAT_RECENT_LIMIT]))
+                recent_q = list(reversed(session_questions[:CHAT_RECENT_LIMIT]))
+                recent_a = list(reversed(session_answers[:CHAT_RECENT_LIMIT]))
                 for q, a in zip(recent_q, recent_a):
                     history.append({"role": "user", "content": q})
                     history.append({"role": "assistant", "content": a})
@@ -1204,11 +1330,14 @@ def language_chat(request):
                 answer = chat(language_text, history, allow_search=web_search_requested)
                 result = _history_answer_text(answer)
 
-                ChatHistory.objects.create(
+                record = ChatHistory.objects.create(
                     username=user_obj,
                     question=language_text,
-                    answer=result
+                    answer=result,
+                    # 旧历史（未归属会话）里继续对话时保持 NULL，避免凭空“归属”到新会话
+                    session_id=None if session_id == LEGACY_SESSION_ID else session_id
                 )
+                last_chat_id = record.chat_id
 
                 # AJAX 请求返回 JSON
                 if request.headers.get('X-Requested-With') == 'XMLHttpRequest':
@@ -1219,6 +1348,7 @@ def language_chat(request):
                         'search_status': answer.search_status,
                         'search_notice': answer.search_notice,
                         'search_provider': answer.search_provider,
+                        'chat_id': record.chat_id,
                         'time': timezone.now().strftime('%Y-%m-%d %H:%M:%S')
                     })
 
@@ -1246,10 +1376,11 @@ def language_chat(request):
                         '可点击下方示例问题查看离线内容，或稍后重试。'
                     )
                 result = sanitize_ai_output(result)
-                ChatHistory.objects.create(
-                    username=user_obj,
-                    question=language_text,
-                    answer=result
+                # 离线兜底不是模型实时回答，不写入历史，避免污染上下文与侧栏；
+                # 响应仍保留 offline/failure_code 标识，供前端显示“离线示例”徽标。
+                logger.info(
+                    "用户 %s 使用离线兜底回答 code=%s，未写入历史",
+                    username, exc.code,
                 )
                 if request.headers.get('X-Requested-With') == 'XMLHttpRequest':
                     return JsonResponse({
@@ -1284,9 +1415,11 @@ def language_chat(request):
         'questions': questions,
         'answers': answers,
         'times': times,
-        'chat_history': zip(times, questions, answers),
-        'length': len(times),
-        'list_length': range(len(times)),
+        'chat_history': chat_entries,
+        'length': len(chat_entries),
+        'list_length': range(len(chat_entries)),
+        'last_chat_id': last_chat_id,
+        'initial_session_id': session_id,
         'language_text': language_text,
         'search_available': search_available,
     }
@@ -1308,7 +1441,7 @@ def _history_answer_text(answer: ChatAnswer) -> str:
 
 
 def get_chat_history(request):
-    """获取指定时间戳之前的聊天历史（用于切换会话）"""
+    """获取指定时间戳及之前的聊天历史（用于向更早翻页）"""
     from django.http import JsonResponse
 
     username = request.session.get('username', '')
@@ -1329,15 +1462,27 @@ def get_chat_history(request):
     except Exception:
         pass
 
-    # 获取该时间及之后的记录（会话内的完整对话）
-    history = ChatHistory.objects.filter(
+    # 向更早翻页：取该时间点及之前最近的 N 条，再按时间正序返回给前端渲染
+    query = ChatHistory.objects.filter(
         username=username,
-        timestamp__gte=before_time
-    ).exclude(question='').order_by('timestamp')[:CHAT_HISTORY_LIMIT]
+        timestamp__lte=before_time
+    )
+    session_id = (request.GET.get('session_id') or '').strip()[:64]
+    if session_id == LEGACY_SESSION_ID:
+        # 历史遗留记录（session_id 为 NULL）作为“未归属会话”单独展示
+        query = query.filter(session_id__isnull=True)
+    elif session_id:
+        query = query.filter(session_id=session_id)
+    history = list(
+        query.exclude(question='').order_by('-timestamp')[:CHAT_HISTORY_LIMIT]
+    )
+    history.reverse()
 
     messages_data = []
     for item in history:
         messages_data.append({
+            'chat_id': item.chat_id,
+            'session_id': item.session_id or '',
             'question': item.question,
             'answer': sanitize_ai_output(item.answer or ''),
             'time': item.timestamp.strftime('%Y-%m-%d %H:%M:%S')
@@ -1346,6 +1491,94 @@ def get_chat_history(request):
     return JsonResponse({
         'status': 'success',
         'messages': messages_data
+    })
+
+
+# =============================================================================
+# 问答历史写操作：删除单条 / 新建会话 / 切换会话 / 清空当前会话
+# =============================================================================
+
+def _chat_json_error(message: str, status: int = 400) -> JsonResponse:
+    return JsonResponse({'status': 'error', 'message': message}, status=status)
+
+
+@csrf_protect
+@login_required_redirect
+@require_POST
+def chat_delete_message(request):
+    """删除单条问答记录（按主键删除，且只能删除自己的记录）。"""
+    username = request.session.get('username', '')
+    if not username:
+        return _chat_json_error('请先登录', 401)
+
+    chat_id = (request.POST.get('chat_id') or '').strip()
+    if not chat_id.isdigit():
+        return _chat_json_error('缺少有效的消息编号')
+
+    deleted, _ = ChatHistory.objects.filter(
+        chat_id=int(chat_id), username=username
+    ).delete()
+    if not deleted:
+        return _chat_json_error('记录不存在或无权删除', 404)
+    return JsonResponse({'status': 'success', 'deleted_chat_id': int(chat_id)})
+
+
+@csrf_protect
+@login_required_redirect
+@require_POST
+def chat_new_session(request):
+    """新建会话：记录前端生成的 session_id，刷新后仍指向这段新对话。"""
+    username = request.session.get('username', '')
+    if not username:
+        return _chat_json_error('请先登录', 401)
+
+    raw = (request.POST.get('session_id') or '').strip()[:64]
+    session_id = raw or uuid.uuid4().hex
+    request.session['chat_session_id'] = session_id
+    return JsonResponse({'status': 'success', 'session_id': session_id})
+
+
+@csrf_protect
+@login_required_redirect
+@require_POST
+def chat_select_session(request):
+    """切换历史会话：把当前会话写入服务端 session；空值表示浏览未归属会话的旧历史。"""
+    username = request.session.get('username', '')
+    if not username:
+        return _chat_json_error('请先登录', 401)
+
+    raw = (request.POST.get('session_id') or '').strip()[:64]
+    if raw == LEGACY_SESSION_ID:
+        raw = ''
+    request.session['chat_session_id'] = raw
+    return JsonResponse({'status': 'success', 'session_id': raw})
+
+
+@csrf_protect
+@login_required_redirect
+@require_POST
+def chat_clear_session(request):
+    """清空当前会话：删除该 session_id 下的全部问答记录，并切到一个新会话。"""
+    username = request.session.get('username', '')
+    if not username:
+        return _chat_json_error('请先登录', 401)
+
+    session_id = (request.POST.get('session_id') or '').strip()[:64]
+    if not session_id or session_id == LEGACY_SESSION_ID:
+        return _chat_json_error('旧历史未归属会话，不能整段清空，请逐条删除')
+
+    deleted, _ = ChatHistory.objects.filter(
+        username=username, session_id=session_id
+    ).delete()
+    new_session_id = (
+        (request.POST.get('new_session_id') or '').strip()[:64]
+        or uuid.uuid4().hex
+    )
+    request.session['chat_session_id'] = new_session_id
+    return JsonResponse({
+        'status': 'success',
+        'deleted_count': deleted,
+        'session_id': new_session_id,
     })
 
 
@@ -1583,11 +1816,19 @@ def language_map(request):
         }, json_dumps_params={'ensure_ascii': False})
 
     # 默认行为保持不变：整页渲染仍使用全量点集，仅数据来源改为缓存快照
+    threshold = snapshot['riskMeta'].get('threshold')
+    if isinstance(threshold, (int, float)) and 0 < threshold <= 1:
+        # riskMeta.threshold 存的是比例（0.5），页面展示统一转成百分数
+        risk_threshold_pct = int(round(threshold * 100))
+    else:
+        risk_threshold_pct = threshold
+
     context = {
         'name': name,
         'username': user.username if user else '',
         'map_data': snapshot['points'],
         'map_risk_meta': snapshot['riskMeta'],
+        'risk_threshold_pct': risk_threshold_pct,
         'endangerment_stats': snapshot['stats'],
         'endangerment_levels': ENDANGERMENT_LEVELS,
         'total_languages': snapshot['total'],
@@ -1608,15 +1849,21 @@ def translation_memory_list(request):
 
     user, name, _ = get_user_context(request)
 
-    # 获取用户的翻译记忆
-    memories = TranslationMemory.objects.filter(
+    # 获取用户的翻译记忆，分页展示（计数用 paginator.count，避免只取前 N 条）
+    memories_queryset = TranslationMemory.objects.filter(
         username=user.username
-    ).order_by('-created_at')[:50]
+    ).order_by('-created_at')
+    paginator = Paginator(memories_queryset, TRANSLATION_MEMORY_PAGE_SIZE)
+    page_obj = paginator.get_page(request.GET.get('page'))
 
     context = {
         'name': name,
         'username': user.username,
-        'memories': memories,
+        'memories': page_obj,
+        'page_obj': page_obj,
+        'paginator': paginator,
+        'total_count': paginator.count,
+        'page_numbers': pagination_window(page_obj.number, paginator.num_pages),
     }
 
     return render(request, 'translation_memory.html', context)

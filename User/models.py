@@ -79,6 +79,11 @@ class ChatHistory(models.Model):
     question = models.TextField('问题')
     answer = models.TextField('回答')
     timestamp = models.DateTimeField('时间', auto_now_add=True, db_index=True)
+    # 会话隔离标识：由前端每次“新对话”生成并随请求提交；
+    # 历史遗留数据为 NULL，表示未归属任何新会话，不会被读入新会话上下文。
+    session_id = models.CharField(
+        '会话ID', max_length=64, null=True, blank=True, db_index=True
+    )
 
     class Meta:
         db_table = 'chat_history'

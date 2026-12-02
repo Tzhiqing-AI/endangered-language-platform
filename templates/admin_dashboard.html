@@ -161,8 +161,8 @@
                 <div class="stat-icon blue"><i class="bi bi-globe2"></i></div>
                 <div class="stat-content">
                     <div class="stat-value">{{ total_languages }}</div>
-                    <div class="stat-label">收录语言</div>
-                    <div class="stat-change">{{ endangered_languages }} 种濒危</div>
+                    <div class="stat-label">收录语言记录</div>
+                    <div class="stat-change">{{ endangered_languages }} 条 UNESCO 濒危</div>
                 </div>
             </div>
 
@@ -179,7 +179,7 @@
                 <div class="stat-icon purple"><i class="bi bi-journal-text"></i></div>
                 <div class="stat-content">
                     <div class="stat-value">{{ total_posts }}</div>
-                    <div class="stat-label">帖子总数</div>
+                    <div class="stat-label">已发布帖子</div>
                     <div class="stat-change">+{{ posts_week }} 本周</div>
                 </div>
             </div>
@@ -226,7 +226,7 @@
                             <div>
                                 <div class="list-item-title">
                                     <a href="{% url 'Community:post_detail' post.id %}" style="color: inherit; text-decoration: none;">
-                                        {{ post.title|truncatewords:10 }}
+                                        {{ post.title|truncatechars:40 }}
                                     </a>
                                 </div>
                                 <div class="list-item-meta">
@@ -284,7 +284,7 @@
                     <a href="{% url 'Dashboard:user_management' %}" class="btn btn-outline-primary">
                         <i class="bi bi-people"></i> 用户管理
                     </a>
-                    <a href="{% url 'Community:moderation_queue' %}" class="btn btn-outline-warning">
+                    <a href="{% url 'Community:moderation_queue' %}" class="btn btn-outline-warning" title="待审数量仅统计帖子，不含回复">
                         <i class="bi bi-shield-check"></i> 审核队列
                         {% if posts_pending > 0 %}
                         <span class="badge bg-warning">{{ posts_pending }}</span>

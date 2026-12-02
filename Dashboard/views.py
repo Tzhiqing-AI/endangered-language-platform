@@ -17,6 +17,7 @@ from Dashboard.language_views import (
     user_management,
     user_management_post,
     admin_dashboard,
+    import_template,
 )
 
 # AI 功能视图
@@ -26,6 +27,10 @@ from Dashboard.ai_views import (
     language_map,
     language_chat,
     get_chat_history,
+    chat_delete_message,
+    chat_new_session,
+    chat_select_session,
+    chat_clear_session,
     translation_memory_list,
     translation_rate,
     glossary_manage,
@@ -47,8 +52,13 @@ __all__ = [
     'user_management',
     'user_management_post',
     'get_chat_history',
+    'chat_delete_message',
+    'chat_new_session',
+    'chat_select_session',
+    'chat_clear_session',
     'translation_memory_list',
     'translation_rate',
     'glossary_manage',
     'admin_dashboard',
+    'import_template',
 ]
